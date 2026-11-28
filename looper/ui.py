@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -72,7 +72,8 @@ FPS = 30
 CLEAR_HOLD_MS = 1000
 NOTE_SECONDS = 1.8
 ASSETS = (Path(__file__).resolve().parent.parent / "assets").as_posix()
-WIDE_MIN_WIDTH = 1100          # narrower than this: side cards move under the loop
+WIDE_MIN_WIDTH = 1100
+AUDIO_SWITCH_INTERVAL = 0.0005   # seconds; see main()          # narrower than this: side cards move under the loop
 CLICK_VOLUME_RANGE_DB = (-30.0, 0.0)
 CLICK_RESET_DB = -6.0
 LOOP_RESET_DB = 0.0
@@ -527,53 +528,70 @@ class TempoBox(QDoubleSpinBox):
         return f"{value:g}"
 
 
+NO_AUDIO_RING = RingInfo(0, 0, 4, -1, "—", "no audio device", MUTED, "NO AUDIO")
+
+
 class LoopRing(QWidget):
+    """The loop as a ring. Only the moving arc is drawn every frame: the face and the
+    numbers/beat dots are cached as images and redrawn only when they change. Every
+    millisecond the window spends in Python here is a millisecond the audio thread
+    might have to wait (they share Python's lock), so this matters."""
+
     def __init__(self) -> None:
         super().__init__()
-        self.engine: Engine | None = None
+        self.info = NO_AUDIO_RING
+        self._face_key = self._face = None
+        self._marks_key = self._marks = None
         self.setMinimumSize(220, 220)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)    # the face layer covers everything: no parent redraw
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+    def set_info(self, info: RingInfo) -> None:
+        if info != self.info:
+            self.info = info
+            self.update()
+
+    def _geometry(self) -> tuple[float, QRectF, float, QRectF]:
         side = min(self.width(), self.height()) - 8
-        if side < 60:
-            return
         rect = QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side)
         thick = max(6.0, side * 0.048)
         arc = rect.adjusted(thick, thick, -thick, -thick)       # room for the glow
-        center = rect.center()
-        info = (ring_info(self.engine) if self.engine
-                else RingInfo(0, 0, 4, -1, "—", "no audio device", MUTED, "NO AUDIO"))
+        return side, rect, thick, arc
 
+    def _layer(self, area: QRectF, fill: QColor) -> tuple[QPixmap, QPainter]:
+        """An image covering ``area`` of the widget, painted in widget coordinates."""
+        dpr = self.devicePixelRatioF()
+        pixmap = QPixmap(math.ceil(area.width() * dpr), math.ceil(area.height() * dpr))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(fill)
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(-area.topLeft())
+        return pixmap, p
+
+    def _draw_face(self) -> QPixmap:
+        side, rect, thick, arc = self._geometry()
+        pixmap, p = self._layer(QRectF(self.rect()), QColor(BG))     # opaque: a plain copy each frame
         face = arc.adjusted(thick * 0.9, thick * 0.9, -thick * 0.9, -thick * 0.9)
-        gradient = QRadialGradient(center, face.width() / 2)
+        gradient = QRadialGradient(rect.center(), face.width() / 2)
         gradient.setColorAt(0.0, QColor(SURFACE_HI))
         gradient.setColorAt(1.0, QColor(SURFACE))
         p.setPen(Qt.NoPen)
         p.setBrush(gradient)
         p.drawEllipse(face)
-
         pen = QPen(QColor(TRACK), thick)
         pen.setCapStyle(Qt.FlatCap)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(arc)
-        fraction = min(1.0, info.fraction)
-        if fraction > 0:
-            span = -round(fraction * 360 * 16)
-            glow = QColor(info.color)
-            glow.setAlphaF(0.12)
-            glow_pen = QPen(glow, thick * 1.8)
-            glow_pen.setCapStyle(Qt.FlatCap)
-            p.setPen(glow_pen)
-            p.drawArc(arc, 90 * 16, span)
-            pen.setColor(QColor(info.color))
-            pen.setCapStyle(Qt.RoundCap if fraction < 1 else Qt.FlatCap)
-            p.setPen(pen)
-            p.drawArc(arc, 90 * 16, span)
+        p.end()
+        return pixmap
 
+    def _draw_marks(self, info: RingInfo) -> QPixmap:
+        """Beat dots and the text: these change once a beat at most."""
+        side, rect, thick, arc = self._geometry()
+        center = rect.center()
+        pixmap, p = self._layer(rect.toAlignedRect().toRectF(), Qt.transparent)
         if info.ticks:
             r = side / 2 - thick * 2.6
             dot = max(1.6, side * 0.009 * min(1.0, 24 / info.ticks) ** 0.5)
@@ -610,6 +628,39 @@ class LoopRing(QWidget):
         p.setPen(QColor(MUTED))
         p.drawText(QRectF(rect.left() + side * 0.15, center.y() + side * 0.13, side * 0.7, side * 0.08),
                    Qt.AlignCenter, info.sub)
+        p.end()
+        return pixmap
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        side, rect, thick, arc = self._geometry()
+        if side < 60:
+            return
+        info = self.info
+        size_key = (self.width(), self.height(), self.devicePixelRatioF())
+        if self._face_key != size_key:
+            self._face_key, self._face = size_key, self._draw_face()
+        marks_key = (size_key, info.ticks, info.accent_every, info.current_tick, info.main, info.sub,
+                     info.color, info.title)
+        if self._marks_key != marks_key:
+            self._marks_key, self._marks = marks_key, self._draw_marks(info)
+
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._face)
+        fraction = min(1.0, info.fraction)
+        if fraction > 0:
+            p.setRenderHint(QPainter.Antialiasing)
+            span = -round(fraction * 360 * 16)
+            glow = QColor(info.color)
+            glow.setAlphaF(0.12)
+            glow_pen = QPen(glow, thick * 1.8)
+            glow_pen.setCapStyle(Qt.FlatCap)
+            p.setPen(glow_pen)
+            p.drawArc(arc, 90 * 16, span)
+            pen = QPen(QColor(info.color), thick)
+            pen.setCapStyle(Qt.RoundCap if fraction < 1 else Qt.FlatCap)
+            p.setPen(pen)
+            p.drawArc(arc, 90 * 16, span)
+        p.drawPixmap(rect.toAlignedRect().topLeft(), self._marks)
 
 
 class LevelMeter(QWidget):
@@ -624,6 +675,7 @@ class LevelMeter(QWidget):
         self.hold_db = self.FLOOR
         self._hold_until = 0.0
         self.clipped = False
+        self._shown = None
         self.setMinimumSize(30, 120)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self.setToolTip(tooltip + f" CLIP goes out {CLIP_HOLD_SECONDS:g} s after the last overload "
@@ -637,7 +689,10 @@ class LevelMeter(QWidget):
         if db >= self.hold_db or now > self._hold_until:
             self.hold_db, self._hold_until = db, now + 1.5
         self.clipped = clipped
-        self.update()
+        shown = (round(self.level_db * 2), round(self.hold_db * 2), clipped)
+        if shown != self._shown:                 # silence or a steady level: no redraw
+            self._shown = shown
+            self.update()
 
     def readout(self) -> str:
         return "—" if self.hold_db <= self.FLOOR else f"{self.hold_db:.0f} dB"
@@ -1744,8 +1799,7 @@ class LooperWindow(QMainWindow):
         if hint != self.hint.text():
             self.hint.setText(hint)
 
-        self.ring.engine = e
-        self.ring.update()
+        self.ring.set_info(ring_info(e) if e else NO_AUDIO_RING)
         self.layers.refresh(e)
 
         now = time.monotonic()
@@ -1902,6 +1956,10 @@ def build_window(cfg: config_mod.Config, server: str, devices: list[Device]) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
+    # The audio callback runs Python too and needs Python's lock for every block. By
+    # default a busy thread keeps the lock up to 5 ms before handing it over; the
+    # window's drawing could then make the callback miss its deadline (crackles).
+    sys.setswitchinterval(AUDIO_SWITCH_INTERVAL)
     args = build_parser().parse_args(argv)
     cfg = config_mod.load()
     apply_args(cfg, args)

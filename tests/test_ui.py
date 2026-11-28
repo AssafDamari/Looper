@@ -509,3 +509,21 @@ def test_export_with_drums(window, tmp_path, monkeypatch):
     audio, sr = soundfile.read(path)
     assert sr == SR and len(audio) == 3 * 16000      # a 3-bar loop and the 1-bar groove: one pass
     assert np.max(np.abs(audio[:2000])) > 0.05        # the downbeat kick is in the file
+
+
+def test_ring_redraws_only_what_changed(window):
+    """The window's drawing shares Python's lock with the audio callback, so the ring
+    keeps its face and numbers as cached images and skips redraws when nothing changed."""
+    e = window.engine
+    e.press()
+    run(e, 16000 + BLOCK)
+    window.refresh()
+    window.ring.grab()
+    face, marks = window.ring._face, window.ring._marks
+    run(e, BLOCK)                                      # the arc moves, the beat doesn't
+    window.refresh()
+    window.ring.grab()
+    assert window.ring._face is face and window.ring._marks is marks
+    info = window.ring.info
+    window.refresh()                                   # no audio processed: same info
+    assert window.ring.info is info

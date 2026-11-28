@@ -210,6 +210,7 @@ def apply_args(cfg: config_mod.Config, args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    sys.setswitchinterval(0.0005)    # let the audio callback get Python's lock quickly (see ui.main)
     args = build_parser().parse_args(argv)
     cfg = config_mod.load()
     apply_args(cfg, args)
