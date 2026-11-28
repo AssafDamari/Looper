@@ -1,0 +1,9 @@
+# Ranges, not pins: the dev machine runs Python 3.10 and the target laptop
+# (Ubuntu 26.04) runs a much newer Python, so pip picks a different numpy on each.
+numpy>=1.26
+sounddevice>=0.4.6
+soundfile>=0.12
+# PySide6 6.12.0 leaks references to None on Python < 3.12 (None isn't immortal
+# there), which crashes the window within seconds. Newer Pythons are unaffected.
+PySide6-Essentials>=6.6,<6.12; python_version < "3.12"
+PySide6-Essentials>=6.6; python_version >= "3.12"
