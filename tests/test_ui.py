@@ -154,7 +154,7 @@ def test_refresh_in_every_state(window):
         window.refresh()
         info = ring_info(e)
         assert 0.0 <= info.fraction <= 1.0
-        assert window.banner.text()
+        assert info.title and window.hint.text()
 
 
 def test_close_saves_settings(window, tmp_path):
@@ -280,15 +280,14 @@ def test_clip_lights_go_out_by_themselves(window, monkeypatch):
     e = window.engine
     e.input_clipped = e.output_clipped = True
     window.refresh()
-    assert window.meter.clipped
-    assert "#d63a3a" in window.out_clip.styleSheet()
+    assert window.meter.clipped and window.out_meter.clipped
     clock[0] += 2.0
     window.refresh()
     assert window.meter.clipped                         # still within 3 s
     clock[0] += 1.5
     window.refresh()
     assert not window.meter.clipped                     # 3.5 s after: out
-    assert "#d63a3a" not in window.out_clip.styleSheet()
+    assert not window.out_meter.clipped
 
 
 def test_clicking_the_meter_resets_clip_lights_now(window):
@@ -319,6 +318,62 @@ def test_loop_volume_slider_and_keys(window, tmp_path):
     assert '"loop_volume_db": -3.0' in saved
 
 
+def test_click_fader_sets_the_click_volume(window, tmp_path):
+    e = window.engine
+    assert window.click_slider.value() == -6           # the default 0.5
+    window.click_slider.setValue(-12)
+    assert e.click_volume == pytest.approx(10 ** (-12 / 20))
+    assert window.click_fader.value.text() == "-12 dB"
+    window.close()
+    saved = (tmp_path / "guitar-looper" / "config.json").read_text()
+    assert '"click_volume": 0.25' in saved
+
+
+def test_layout_follows_the_window_width(window):
+    window.resize(1400, 900)
+    window._arrange(window.width() >= 1100)
+    assert window._wide
+    assert window.body.getItemPosition(window.body.indexOf(window.mixer_card))[:2] == (0, 2)
+    window._arrange(False)                               # narrow: Session over Mixer, beside the loop
+    assert window.body.getItemPosition(window.body.indexOf(window.center))[:2] == (0, 0)
+    assert window.body.getItemPosition(window.body.indexOf(window.side))[:2] == (0, 1)
+    assert window.side_layout.indexOf(window.session_card) == 0
+    assert window.side_layout.indexOf(window.mixer_card) == 1
+    window._arrange(True)                                # and back
+    assert window.body.getItemPosition(window.body.indexOf(window.session_card))[:2] == (0, 0)
+    assert window.side_layout.indexOf(window.session_card) == -1
+
+
+def test_segmented_controls_act_like_combo_boxes(window):
+    e = window.engine
+    window.count_box.setCurrentIndex(window.count_box.findData(2))
+    assert e.count_in_bars == 2 and window.count_box.currentData() == 2
+    window.beats_box.setCurrentIndex(window.beats_box.findData(3))
+    run(e, BLOCK)
+    assert e.beats_per_bar == 3
+    assert window.snap_box.findData("nope") == -1
+
+
+def test_layer_chips():
+    from looper.ui import LayerChips
+
+    chips = LayerChips()
+    assert [t for t, _, _ in chips.entries(2, 1, True)] == ["Base", "Dub 1", "Dub 2", "●  Dub 3", "Dub 4"]
+    assert [s for _, s, _ in chips.entries(1, 2, False)] == ["chip", "chip", "chipUndone", "chipUndone"]
+    many = chips.entries(10, 0, False)
+    assert many[0][0] == "Base" and many[1][0] == "+5" and many[-1][0] == "Dub 10"
+    assert len(many) == 2 + LayerChips.MAX_KEPT_SHOWN - 1
+
+
+def test_output_meter_reads_the_engine(window):
+    e = window.engine
+    e.monitor = True
+    run(e, BLOCK, 0.5)
+    window.refresh()
+    assert window.out_meter.hold_db == pytest.approx(-6.0, abs=0.1)
+    assert e.output_peak == 0.0                          # taken
+
+
 # ---- drums ---------------------------------------------------------------------
 
 def test_d_key_starts_a_drum_jam_and_space_records_on_the_next_bar(window):
@@ -332,7 +387,7 @@ def test_d_key_starts_a_drum_jam_and_space_records_on_the_next_bar(window):
     assert e.drums_playing and e.state is State.IDLE
     assert "■" in window.drums_button.text() and window.fill_button.isEnabled()
     assert "next bar" in window.main_button.text()
-    assert ring_info(e).sub.endswith("drums")
+    assert ring_info(e).title.startswith("DRUMS")
     run(e, 5000)
     key(window, Qt.Key_Space, " ")
     run(e, BLOCK)

@@ -170,6 +170,7 @@ class Engine:
         self.capturing = False      # first take still being written
         self._capture_end = 0       # ...up to this loop index (L + crossfade) once L is known
         self.input_peak = 0.0       # max |input| since the UI last called take_input_peak()
+        self.output_peak = 0.0      # max |output| (after the limiter) since take_output_peak()
         self.input_clipped = False
         self.output_clipped = False
         self.status_errors = 0      # xruns and other PortAudio status flags
@@ -272,6 +273,10 @@ class Engine:
 
     def take_input_peak(self) -> float:
         peak, self.input_peak = self.input_peak, 0.0
+        return peak
+
+    def take_output_peak(self) -> float:
+        peak, self.output_peak = self.output_peak, 0.0
         return peak
 
     # ---- read-only views for the UI ---------------------------------------
@@ -412,6 +417,8 @@ class Engine:
         """
         frames = len(out)
         peak = float(np.max(np.abs(out)))
+        if peak > self.output_peak:
+            self.output_peak = min(peak, 1.0)     # what leaves the limiter never exceeds full scale
         target = 1.0
         if peak > 1.0:
             target = 1.0 / peak

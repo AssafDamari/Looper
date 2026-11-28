@@ -3,6 +3,10 @@
 The window never touches audio directly: it sends commands to the engine and
 redraws from the engine's state ~30 times a second.
 
+Layout (wide window): Session settings on the left, the loop ring and the
+transport in the middle (drums under them), the mixer on the right. In a
+narrow window the loop goes on top and the two side cards sit under it.
+
 Keys work anywhere in the window (an application-wide filter catches them
 before buttons can, so Space never "clicks" a focused button):
   Space            count-in + record / close loop / overdub on-off
@@ -24,8 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -35,6 +39,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -43,9 +48,12 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
+    QStyleOptionButton,
     QVBoxLayout,
     QWidget,
 )
@@ -63,14 +71,40 @@ from .session import Session, SessionError, open_session, prepare_audio, remembe
 FPS = 30
 CLEAR_HOLD_MS = 1000
 NOTE_SECONDS = 1.8
+ASSETS = (Path(__file__).resolve().parent.parent / "assets").as_posix()
+WIDE_MIN_WIDTH = 1100          # narrower than this: side cards move under the loop
+CLICK_VOLUME_RANGE_DB = (-30.0, 0.0)
+CLICK_RESET_DB = -6.0
+LOOP_RESET_DB = 0.0
+DRUM_RESET_DB = -10.0
+
+# ---- theme -----------------------------------------------------------------------
+
+BG = "#111720"           # window
+SURFACE = "#1a2230"      # cards
+SURFACE_HI = "#202a3b"   # the ring's face
+RAISED = "#243044"       # buttons, inputs
+RAISED_HI = "#2d3b52"    # hover
+BORDER = "#2c384c"
+BORDER_HI = "#3d4d66"
+TRACK = "#273246"        # empty ring, meter and fader tracks
+TEXT = "#e6edf5"
+MUTED = "#8593a6"
+DIM = "#56637a"          # disabled text
+ACCENT = "#2dd4bf"       # teal
+ACCENT_BG = "#173f45"
+DRUM_COLOR = "#a78bfa"
+CLICK_COLOR = "#94a3b8"
+CLIP_COLOR = "#ef4444"
+METER_COLORS = ((-60, -18, "#22c55e"), (-18, -6, "#eab308"), (-6, 0, "#ef4444"))
 
 STATE_COLORS = {
-    State.IDLE: "#5f6b7a",
-    State.COUNT_IN: "#e0a800",
-    State.RECORDING: "#d63a3a",
-    State.PLAYING: "#2fa84f",
-    State.OVERDUBBING: "#e8772e",
-    State.STOPPED: "#3d7bd9",
+    State.IDLE: "#64748b",
+    State.COUNT_IN: "#f5b83d",
+    State.RECORDING: "#ef4444",
+    State.PLAYING: "#22c55e",
+    State.OVERDUBBING: "#f97316",
+    State.STOPPED: "#3b82f6",
 }
 STATE_TITLES = {
     State.IDLE: "READY",
@@ -88,17 +122,98 @@ STATE_HINTS = {
     State.OVERDUBBING: "Space: keep this overdub   ·   U: throw it away",
     State.STOPPED: "Space or S: play   ·   hold Esc: clear",
 }
-KEY_HELP = ("Space record / overdub · U undo · R redo · S stop/play · hold Esc clear · "
-            "D drums · F fill · +/− tempo · T tap · ↑↓ loop volume · K metronome · M monitor · "
-            "[ ] sync · Ctrl+E export")
 DRUMS_HINT = "Drums are playing · Space: record from the next bar   ·   F: fill   ·   S or D: stop drums"
+KEY_ROWS = (
+    ("Space", "Record · close the loop · overdub on/off"),
+    ("S  or  Enter", "Stop / play"),
+    ("U  or  Backspace", "Undo (while overdubbing: throw the overdub away)"),
+    ("R", "Redo"),
+    ("Esc (hold 1 s)", "Clear everything"),
+    ("D", "Drums on/off"),
+    ("F", "Drum fill on the next bar"),
+    ("+  /  −", "Tempo"),
+    ("T", "Tap tempo"),
+    ("↑  /  ↓", "Loop volume"),
+    ("K", "Metronome while playing"),
+    ("M", "Monitor through the app"),
+    ("[  /  ]", "Overdub sync −/+ 1 ms"),
+    ("Ctrl+E", "Export the loop to WAV"),
+)
 
-BG = "#16191d"
-PANEL = "#1f2328"
-TRACK = "#2c323a"
-TEXT = "#e6e9ed"
-MUTED = "#8a939e"
-DRUM_COLOR = "#8e5bd6"
+
+def stylesheet() -> str:
+    return f"""
+QWidget {{ color:{TEXT}; }}
+QMainWindow, QDialog, QWidget#root {{ background:{BG}; }}
+QScrollArea {{ background:{BG}; border:none; }}
+QFrame#card {{ background:{SURFACE}; border:1px solid {BORDER}; border-radius:14px; }}
+QFrame#sep {{ background:{BORDER}; border:none; max-height:1px; min-height:1px; }}
+QLabel {{ background:transparent; }}
+QLabel#cardTitle {{ color:{MUTED}; font-size:11px; font-weight:bold; letter-spacing:1.5px; }}
+QLabel#field {{ color:{MUTED}; font-size:12px; }}
+QLabel#appTitle {{ font-size:17px; font-weight:bold; }}
+QLabel#logo {{ color:{ACCENT}; font-size:18px; }}
+QLabel#pill {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:13px;
+               padding:4px 12px; color:{MUTED}; }}
+QLabel#hint {{ color:{TEXT}; font-size:14px; }}
+QLabel#stripTitle {{ color:{MUTED}; font-size:11px; font-weight:bold; letter-spacing:1px; }}
+QLabel#readout {{ color:{MUTED}; font-size:12px; }}
+QLabel#unit {{ color:{MUTED}; font-size:11px; font-weight:bold; letter-spacing:1px; }}
+QLabel#kbd {{ background:{RAISED}; border:1px solid {BORDER_HI}; border-radius:6px; padding:2px 8px;
+              color:{TEXT}; font-weight:bold; }}
+QLabel#chip {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:11px; padding:2px 10px; }}
+QLabel#chipRec {{ background:#3a2616; border:1px solid {STATE_COLORS[State.OVERDUBBING]};
+                  border-radius:11px; padding:2px 10px; color:{STATE_COLORS[State.OVERDUBBING]}; }}
+QLabel#chipUndone {{ background:transparent; border:1px dashed {BORDER_HI}; border-radius:11px;
+                     padding:2px 10px; color:{DIM}; }}
+QPushButton {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:8px; padding:6px 14px; }}
+QPushButton:hover {{ background:{RAISED_HI}; border-color:{BORDER_HI}; }}
+QPushButton:pressed {{ background:{BORDER}; }}
+QPushButton:disabled {{ color:{DIM}; background:{SURFACE}; border-color:{BORDER}; }}
+QPushButton[role="ghost"] {{ background:transparent; border-color:transparent; color:{MUTED}; }}
+QPushButton[role="ghost"]:hover {{ background:{RAISED}; color:{TEXT}; }}
+QPushButton[role="ghost"]:disabled {{ color:{DIM}; }}
+QPushButton[role="round"] {{ border-radius:17px; padding:0; min-width:34px; max-width:34px;
+                             min-height:34px; max-height:34px; font-size:18px; font-weight:bold; }}
+QPushButton[role="value"] {{ background:transparent; border:none; color:{MUTED}; font-size:12px; padding:2px; }}
+QPushButton[role="value"]:hover {{ color:{TEXT}; }}
+QFrame#seg {{ background:{BG}; border:1px solid {BORDER}; border-radius:9px; }}
+QPushButton[role="seg"] {{ background:transparent; border:none; border-radius:6px; padding:5px 4px;
+                           color:{MUTED}; min-width:26px; }}
+QPushButton[role="seg"]:hover {{ color:{TEXT}; background:{RAISED}; }}
+QPushButton[role="seg"]:checked {{ background:{ACCENT_BG}; color:{ACCENT}; font-weight:bold; }}
+QPushButton[role="seg"]:disabled {{ color:{DIM}; }}
+QPushButton[role="seg"]:checked:disabled {{ background:{RAISED}; color:{MUTED}; }}
+QComboBox {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:8px; padding:6px 10px; }}
+QComboBox:hover {{ border-color:{BORDER_HI}; }}
+QComboBox::drop-down {{ border:none; width:28px; }}
+QComboBox::down-arrow {{ image:url("{ASSETS}/chevron-down.svg"); width:12px; height:8px; }}
+QComboBox:disabled {{ color:{DIM}; background:{SURFACE}; }}
+QComboBox QAbstractItemView {{ background:{RAISED}; border:1px solid {BORDER_HI}; outline:0;
+                               selection-background-color:{ACCENT_BG}; selection-color:{TEXT}; }}
+QAbstractSpinBox {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:8px; padding:4px 8px; }}
+QAbstractSpinBox:focus {{ border-color:{ACCENT}; }}
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ subcontrol-origin:border; width:0; height:0; border:none; }}
+QAbstractSpinBox:disabled {{ color:{DIM}; background:{SURFACE}; }}
+QDoubleSpinBox#bpm {{ background:transparent; border:1px solid transparent; font-size:32px; font-weight:bold;
+                      padding:0 4px; }}
+QDoubleSpinBox#bpm:hover {{ border-color:{BORDER}; }}
+QDoubleSpinBox#bpm:focus {{ border-color:{ACCENT}; }}
+QDoubleSpinBox#bpm:disabled {{ background:transparent; color:{MUTED}; }}
+QSlider::groove:vertical {{ width:6px; background:{TRACK}; border-radius:3px; }}
+QSlider::handle:vertical {{ height:14px; margin:0 -10px; border-radius:5px; background:#dbe4ee;
+                            border:1px solid #9fb0c3; }}
+QSlider::handle:vertical:hover {{ background:#ffffff; }}
+QSlider::sub-page:vertical {{ background:{TRACK}; border-radius:3px; }}
+QProgressBar {{ background:{RAISED}; border:1px solid {BORDER}; border-radius:6px; text-align:center;
+                min-height:20px; }}
+QProgressBar::chunk {{ background:{ACCENT_BG}; border-radius:5px; }}
+QToolTip {{ background:{RAISED}; color:{TEXT}; border:1px solid {BORDER_HI}; padding:6px; }}
+"""
+
+
+def db_text(db: float) -> str:
+    return f"{db:+.0f} dB" if round(db) else "0 dB"
 
 
 # ---- what the loop ring shows (pure, testable without a screen) -----------------
@@ -112,11 +227,13 @@ class RingInfo:
     main: str              # big centre text
     sub: str               # smaller text under it
     color: str
+    title: str = ""        # state word above the number
 
 
 def ring_info(engine: Engine) -> RingInfo:
     state = engine.state
     color = STATE_COLORS[state]
+    title = STATE_TITLES[state]
     bpb = engine.beats_per_bar
     beat = engine.beat_samples
     sr = engine.samplerate
@@ -124,9 +241,9 @@ def ring_info(engine: Engine) -> RingInfo:
     if state is State.IDLE:
         if engine.drums_playing:
             fraction, current = engine.jam_position
-            return RingInfo(fraction, bpb, bpb, current, f"{engine.bpm:g}", f"BPM · {bpb}/4 · drums",
-                            DRUM_COLOR)
-        return RingInfo(0.0, bpb, bpb, -1, f"{engine.bpm:g}", f"BPM · {bpb}/4", color)
+            return RingInfo(fraction, bpb, bpb, current, f"{engine.bpm:g}", f"BPM · {bpb}/4",
+                            DRUM_COLOR, "DRUMS · READY")
+        return RingInfo(0.0, bpb, bpb, -1, f"{engine.bpm:g}", f"BPM · {bpb}/4", color, title)
 
     if state is State.COUNT_IN:
         # Whole bars, ending on the downbeat (a count-in from the drums may be part of a bar).
@@ -135,7 +252,8 @@ def ring_info(engine: Engine) -> RingInfo:
         done = total + engine.grid
         ticks = bpb * bars
         current = min(ticks - 1, int(done // beat))
-        return RingInfo(done / total, ticks, bpb, current, str(engine.count_in_beats_left), "count-in", color)
+        return RingInfo(done / total, ticks, bpb, current, str(engine.count_in_beats_left),
+                        "recording starts on the downbeat", color, title)
 
     bar, beat_no = engine.beat_position
     length = engine.loop_length
@@ -145,13 +263,13 @@ def ring_info(engine: Engine) -> RingInfo:
             ticks = engine.loop_beats
             current = int(engine.grid // beat) if ticks else -1
             return RingInfo(engine.grid / length, ticks, bpb, current, f"{bar}.{beat_no}",
-                            f"closing in {engine.closing_in_samples / sr:.1f}s", color)
+                            f"closing in {engine.closing_in_samples / sr:.1f}s", color, title)
         in_bar = engine.grid % engine.bar_samples
         return RingInfo(in_bar / engine.bar_samples, bpb, bpb, int(in_bar // beat),
-                        f"{bar}.{beat_no}", f"recording · bar {bar}", color)
+                        f"{bar}.{beat_no}", f"bar {bar}", color, title)
 
     if not length:
-        return RingInfo(0.0, 0, bpb, -1, "", "", color)
+        return RingInfo(0.0, 0, bpb, -1, "", "", color, title)
 
     position = engine.position
     loop_beats = length / beat
@@ -159,14 +277,15 @@ def ring_info(engine: Engine) -> RingInfo:
     if state is State.STOPPED:
         sub = f"{length / sr:.1f}s loop" if not on_grid else f"{round(loop_beats / bpb):g} bar loop"
         return RingInfo(0.0, round(loop_beats) if on_grid and loop_beats <= 64 else 0, bpb, -1,
-                        "■", sub, color)
+                        "■", sub, color, title)
     if on_grid:
         ticks = round(loop_beats) if loop_beats <= 64 else 0
         bars = loop_beats / bpb
         bars_text = f"{bars:g} bar" + ("" if bars == 1 else "s")
         return RingInfo(position / length, ticks, bpb, int(position // beat) if ticks else -1,
-                        f"{bar}.{beat_no}", f"of {bars_text}", color)
-    return RingInfo(position / length, 0, bpb, -1, f"{position / sr:.1f}s", f"of {length / sr:.1f}s", color)
+                        f"{bar}.{beat_no}", f"of {bars_text}", color, title)
+    return RingInfo(position / length, 0, bpb, -1, f"{position / sr:.1f}s", f"of {length / sr:.1f}s",
+                    color, title)
 
 
 @dataclass(frozen=True)
@@ -185,97 +304,329 @@ class Transport:
 def transport_info(engine: Engine | None) -> Transport:
     """Button labels and states for the transport row. The main button does what Space does."""
     if engine is None:
-        return Transport("●  Record\nSpace", False, MUTED, "■  Stop\nS", False, "↶  Undo\nU", False, False, False)
+        return Transport("●  Record", False, MUTED, "■  Stop", False, "↶  Undo", False, False, False)
     state = engine.state
     red, green, orange = STATE_COLORS[State.RECORDING], STATE_COLORS[State.PLAYING], STATE_COLORS[State.OVERDUBBING]
     jamming = state is State.IDLE and engine.drums_playing
     main = {
-        State.IDLE: ("●  Record from next bar\nSpace" if jamming else "●  Record\nSpace", True, red),
-        State.COUNT_IN: ("✕  Cancel count-in\nSpace", True, STATE_COLORS[State.IDLE]),
+        State.IDLE: ("●  Record from next bar" if jamming else "●  Record", True, red),
+        State.COUNT_IN: ("✕  Cancel count-in", True, STATE_COLORS[State.IDLE]),
         State.RECORDING: (("Closing on the bar line…", False, red) if engine.loop_length
-                          else ("■  Close loop\nSpace", True, green)),
-        State.PLAYING: ("●  Overdub\nSpace", True, orange),
-        State.OVERDUBBING: ("✓  Keep overdub\nSpace", True, green),
-        State.STOPPED: ("▶  Play\nSpace", True, green),
+                          else ("■  Close loop", True, green)),
+        State.PLAYING: ("●  Overdub", True, orange),
+        State.OVERDUBBING: ("✓  Keep overdub", True, green),
+        State.STOPPED: ("▶  Play", True, green),
     }[state]
     playing = state in (State.PLAYING, State.OVERDUBBING)
-    stop = ("▶  Play\nS", True) if state is State.STOPPED else ("■  Stop\nS", playing or jamming)
+    stop = ("▶  Play", True) if state is State.STOPPED else ("■  Stop", playing or jamming)
     if state is State.OVERDUBBING:
-        undo = ("✕  Discard overdub\nU", True)
+        undo = ("✕  Discard", True)
     else:
-        undo = ("↶  Undo\nU", state in (State.PLAYING, State.STOPPED) and engine.layer_count > 0)
+        undo = ("↶  Undo", state in (State.PLAYING, State.STOPPED) and engine.layer_count > 0)
     redo = state in (State.PLAYING, State.STOPPED) and engine.redo_count > 0
     return Transport(*main, *stop, *undo, redo, state is not State.IDLE)
 
 
 # ---- widgets ---------------------------------------------------------------------
 
+def draw_key_chip(p: QPainter, rect: QRectF, text: str, color: QColor, border: QColor) -> None:
+    """A small keyboard-key label, like the ones printed under footswitches."""
+    p.setPen(QPen(border, 1))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(rect, 4, 4)
+    p.setPen(color)
+    p.drawText(rect, Qt.AlignCenter, text)
+
+
+class KeyButton(QPushButton):
+    """A button with its keyboard key shown on it: under the label, or beside it (``inline``)."""
+
+    def __init__(self, text: str = "", key: str = "", inline: bool = False) -> None:
+        super().__init__(text)
+        self.key = key
+        self.inline = inline
+        self.text_color = TEXT
+        self.big = False
+        self.setFocusPolicy(Qt.NoFocus)      # Space must stay the footswitch, not "click" a button
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(36 if inline else 58)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed if inline else QSizePolicy.Preferred)
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        width = fm.horizontalAdvance(self.text()) + 36
+        if self.inline and self.key:
+            width += fm.horizontalAdvance(self.key) + 24
+        return QSize(max(width, 90), 38 if self.inline else 64)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(70, self.minimumHeight())
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        p = QPainter(self)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        opt.text = ""
+        self.style().drawControl(QStyle.CE_PushButton, opt, p, self)   # background from the stylesheet
+        p.setRenderHint(QPainter.Antialiasing)
+        enabled = self.isEnabled()
+        color = QColor(self.text_color if enabled else DIM)
+        hint = QColor(color)
+        hint.setAlphaF(0.75 if enabled else 0.6)
+        r = QRectF(self.rect()).adjusted(8, 4, -8, -4)
+
+        font = QFont(self.font())
+        if self.inline:
+            font.setPixelSize(14)
+        else:
+            font.setPixelSize(int(max(14, min(26 if self.big else 18, r.height() * (0.36 if self.big else 0.3)))))
+        font.setBold(True)
+        key_font = QFont(self.font())
+        key_font.setPixelSize(11 if self.inline else max(10, min(13, font.pixelSize() // 2 + 2)))
+        p.setFont(key_font)
+        key_w = p.fontMetrics().horizontalAdvance(self.key) + 12 if self.key else 0
+        key_h = p.fontMetrics().height() + 2
+
+        p.setFont(font)
+        fm = p.fontMetrics()
+        room = r.width() - (key_w + 8 if self.inline else 0) - 6     # slack: elidedText trims glyph overhang
+        text = self.text()
+        while font.pixelSize() > 12 and fm.horizontalAdvance(text) > room:
+            font.setPixelSize(font.pixelSize() - 1)
+            p.setFont(font)
+            fm = p.fontMetrics()
+        if fm.horizontalAdvance(text) > room and "  " in text:
+            text = text.split("  ", 1)[1]               # "✕  Discard" -> "Discard"
+        if self.inline:
+            gap = 8 if self.key else 0
+            label = fm.elidedText(text, Qt.ElideRight, int(r.width() - key_w - gap))
+            total = fm.horizontalAdvance(label) + gap + key_w
+            x = r.center().x() - total / 2
+            p.setPen(color)
+            p.drawText(QRectF(x, r.top(), total, r.height()), Qt.AlignVCenter | Qt.AlignLeft, label)
+            if self.key:
+                p.setFont(key_font)
+                chip = QRectF(x + total - key_w, r.center().y() - key_h / 2, key_w, key_h)
+                draw_key_chip(p, chip, self.key, hint, hint)
+            return
+        label = fm.elidedText(text, Qt.ElideRight, int(r.width()))
+        gap = 6 if self.key else 0
+        block = fm.height() + (gap + key_h if self.key else 0)
+        top = r.center().y() - block / 2
+        p.setPen(color)
+        p.drawText(QRectF(r.left(), top, r.width(), fm.height()), Qt.AlignCenter, label)
+        if self.key:
+            p.setFont(key_font)
+            chip = QRectF(r.center().x() - key_w / 2, top + fm.height() + gap, key_w, key_h)
+            border = QColor(hint)
+            border.setAlphaF(0.45)
+            draw_key_chip(p, chip, self.key, hint, border)
+
+
+class Toggle(QCheckBox):
+    """An on/off switch with its label (and key, if any) on the left."""
+
+    def __init__(self, text: str, key: str = "") -> None:
+        super().__init__(text)
+        self.key = key
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMinimumHeight(30)
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        return QSize(fm.horizontalAdvance(self.text()) + 100, max(30, fm.height() + 12))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(160, 30)
+
+    def hitButton(self, pos) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on, enabled = self.isChecked(), self.isEnabled()
+        tw, th = 38.0, 22.0
+        x, y = self.width() - tw - 1, (self.height() - th) / 2
+        track = QColor(ACCENT if on else RAISED_HI)
+        if not enabled:
+            track.setAlphaF(0.4)
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(x, y, tw, th), th / 2, th / 2)
+        d = th - 6
+        p.setBrush(QColor("#0b1118" if on else "#c3cfdc"))
+        p.drawEllipse(QRectF(x + tw - d - 3 if on else x + 3, y + 3, d, d))
+
+        p.setFont(self.font())
+        fm = p.fontMetrics()
+        p.setPen(QColor(TEXT if enabled else DIM))
+        label = fm.elidedText(self.text(), Qt.ElideRight, int(x - 40))
+        p.drawText(QRectF(0, 0, x - 8, self.height()), Qt.AlignVCenter | Qt.AlignLeft, label)
+        if self.key:
+            small = QFont(self.font())
+            small.setPixelSize(11)
+            p.setFont(small)
+            kw = p.fontMetrics().horizontalAdvance(self.key) + 10
+            kh = p.fontMetrics().height() + 2
+            chip = QRectF(fm.horizontalAdvance(label) + 8, (self.height() - kh) / 2, kw, kh)
+            draw_key_chip(p, chip, self.key, QColor(MUTED), QColor(BORDER_HI))
+
+
+class Segmented(QFrame):
+    """A row of choices, one selected. Mirrors the bits of QComboBox the window uses."""
+
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, items: list[tuple[str, object]], tooltip: str = "") -> None:
+        super().__init__()
+        self.setObjectName("seg")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(2)
+        self._data = [data for _, data in items]
+        self._buttons: list[QPushButton] = []
+        self._index = -1
+        for i, (text, _) in enumerate(items):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setProperty("role", "seg")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=i: self.setCurrentIndex(i))
+            layout.addWidget(b, 1)
+            self._buttons.append(b)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def count(self) -> int:
+        return len(self._data)
+
+    def findData(self, data) -> int:  # noqa: N802
+        return self._data.index(data) if data in self._data else -1
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._index
+
+    def currentData(self):  # noqa: N802
+        return self._data[self._index] if 0 <= self._index < len(self._data) else None
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        for j, b in enumerate(self._buttons):
+            b.setChecked(j == index)
+        if index != self._index:
+            self._index = index
+            self.currentIndexChanged.emit(index)
+
+
+class TempoBox(QDoubleSpinBox):
+    """The tempo, without a trailing .0 (it still takes 97.5)."""
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802
+        return f"{value:g}"
+
+
 class LoopRing(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.engine: Engine | None = None
-        self.setMinimumSize(260, 260)
+        self.setMinimumSize(220, 220)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+    def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        side = min(self.width(), self.height()) - 12
+        side = min(self.width(), self.height()) - 8
+        if side < 60:
+            return
         rect = QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side)
-        thick = side * 0.075
-        arc = rect.adjusted(thick / 2, thick / 2, -thick / 2, -thick / 2)
+        thick = max(6.0, side * 0.048)
+        arc = rect.adjusted(thick, thick, -thick, -thick)       # room for the glow
+        center = rect.center()
+        info = (ring_info(self.engine) if self.engine
+                else RingInfo(0, 0, 4, -1, "—", "no audio device", MUTED, "NO AUDIO"))
 
-        info = ring_info(self.engine) if self.engine else RingInfo(0, 0, 4, -1, "—", "no audio", MUTED)
+        face = arc.adjusted(thick * 0.9, thick * 0.9, -thick * 0.9, -thick * 0.9)
+        gradient = QRadialGradient(center, face.width() / 2)
+        gradient.setColorAt(0.0, QColor(SURFACE_HI))
+        gradient.setColorAt(1.0, QColor(SURFACE))
+        p.setPen(Qt.NoPen)
+        p.setBrush(gradient)
+        p.drawEllipse(face)
 
         pen = QPen(QColor(TRACK), thick)
         pen.setCapStyle(Qt.FlatCap)
         p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
         p.drawEllipse(arc)
-        if info.fraction > 0:
+        fraction = min(1.0, info.fraction)
+        if fraction > 0:
+            span = -round(fraction * 360 * 16)
+            glow = QColor(info.color)
+            glow.setAlphaF(0.12)
+            glow_pen = QPen(glow, thick * 1.8)
+            glow_pen.setCapStyle(Qt.FlatCap)
+            p.setPen(glow_pen)
+            p.drawArc(arc, 90 * 16, span)
             pen.setColor(QColor(info.color))
+            pen.setCapStyle(Qt.RoundCap if fraction < 1 else Qt.FlatCap)
             p.setPen(pen)
-            p.drawArc(arc, 90 * 16, -round(min(1.0, info.fraction) * 360 * 16))
+            p.drawArc(arc, 90 * 16, span)
 
-        center = rect.center()
         if info.ticks:
-            r_outer = side / 2 - thick - side * 0.02
+            r = side / 2 - thick * 2.6
+            dot = max(1.6, side * 0.009 * min(1.0, 24 / info.ticks) ** 0.5)
+            p.setPen(Qt.NoPen)
             for i in range(info.ticks):
                 angle = math.radians(-90 + 360 * i / info.ticks)
+                pos = center + QPointF(math.cos(angle), math.sin(angle)) * r
                 is_bar = i % info.accent_every == 0
-                length = side * (0.06 if is_bar else 0.03)
-                color = QColor(info.color) if i == info.current_tick else QColor(TEXT if is_bar else MUTED)
-                p.setPen(QPen(color, side * (0.014 if is_bar else 0.008), Qt.SolidLine, Qt.RoundCap))
-                direction = QPointF(math.cos(angle), math.sin(angle))
-                p.drawLine(center + direction * r_outer, center + direction * (r_outer - length))
+                size = dot * (1.7 if is_bar else 1.0)
+                if i == info.current_tick:
+                    p.setBrush(QColor(info.color))
+                    size *= 1.6
+                else:
+                    p.setBrush(QColor(TEXT if is_bar else DIM))
+                p.drawEllipse(pos, size, size)
 
         font = QFont(self.font())
-        font.setPixelSize(max(12, int(side * (0.26 if len(info.main) <= 4 else 0.16))))
         font.setBold(True)
+        font.setPixelSize(max(10, int(side * 0.045)))
+        font.setLetterSpacing(QFont.AbsoluteSpacing, max(1.0, side * 0.006))
+        p.setFont(font)
+        p.setPen(QColor(info.color))
+        p.drawText(QRectF(rect.left(), center.y() - side * 0.25, side, side * 0.08), Qt.AlignCenter, info.title)
+
+        font.setLetterSpacing(QFont.PercentageSpacing, 100)
+        font.setPixelSize(max(14, int(side * (0.22 if len(info.main) <= 4 else 0.15))))
         p.setFont(font)
         p.setPen(QColor(TEXT))
-        main_rect = QRectF(rect.left(), center.y() - side * 0.2, side, side * 0.3)
-        p.drawText(main_rect, Qt.AlignCenter, info.main)
-        font.setPixelSize(max(10, int(side * 0.065)))
+        p.drawText(QRectF(rect.left(), center.y() - side * 0.16, side, side * 0.28), Qt.AlignCenter, info.main)
+
         font.setBold(False)
+        font.setPixelSize(max(10, int(side * 0.048)))
         p.setFont(font)
         p.setPen(QColor(MUTED))
-        p.drawText(QRectF(rect.left(), center.y() + side * 0.1, side, side * 0.12), Qt.AlignCenter, info.sub)
+        p.drawText(QRectF(rect.left() + side * 0.15, center.y() + side * 0.13, side * 0.7, side * 0.08),
+                   Qt.AlignCenter, info.sub)
 
 
 class LevelMeter(QWidget):
-    """Horizontal input meter, -60..0 dBFS, with peak hold and a clip light."""
+    """Vertical level meter, -60..0 dBFS, with peak hold and a clip light on top."""
 
     FLOOR = -60.0
+    LAMP = 18
 
-    def __init__(self) -> None:
+    def __init__(self, tooltip: str) -> None:
         super().__init__()
         self.level_db = self.FLOOR
         self.hold_db = self.FLOOR
         self._hold_until = 0.0
         self.clipped = False
-        self.setMinimumHeight(26)
-        self.setToolTip(f"Guitar input level. Aim for peaks around -12 dB. CLIP lights when the input "
-                        f"overloads and goes out {CLIP_HOLD_SECONDS:g} s after the last overload "
+        self.setMinimumSize(30, 120)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.setToolTip(tooltip + f" CLIP goes out {CLIP_HOLD_SECONDS:g} s after the last overload "
                         "(or click to reset it now).")
 
     def set_peak(self, peak: float, clipped: bool) -> None:
@@ -288,31 +639,46 @@ class LevelMeter(QWidget):
         self.clipped = clipped
         self.update()
 
-    def _x(self, db: float, width: float) -> float:
-        return (db - self.FLOOR) / -self.FLOOR * width
+    def readout(self) -> str:
+        return "—" if self.hold_db <= self.FLOOR else f"{self.hold_db:.0f} dB"
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
-        clip_w = 48
-        w, h = self.width() - clip_w - 6, self.height()
-        p.fillRect(0, 0, w, h, QColor(TRACK))
-        for start, end, color in ((-60, -18, "#2fa84f"), (-18, -6, "#d9b310"), (-6, 0, "#d63a3a")):
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        lamp = QRectF(1, 0, w - 2, self.LAMP)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(CLIP_COLOR if self.clipped else TRACK))
+        p.drawRoundedRect(lamp, 4, 4)
+        small = QFont(self.font())
+        small.setPixelSize(9)
+        small.setBold(True)
+        p.setFont(small)
+        p.setPen(QColor("white" if self.clipped else DIM))
+        p.drawText(lamp, Qt.AlignCenter, "CLIP")
+
+        bar_w = 10.0
+        top, bottom = self.LAMP + 6.0, h - 1.0
+        bar = QRectF((w - bar_w) / 2, top, bar_w, bottom - top)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(TRACK))
+        p.drawRoundedRect(bar, 3, 3)
+
+        def y(db: float) -> float:
+            return bottom - (db - self.FLOOR) / -self.FLOOR * bar.height()
+
+        for start, end, color in METER_COLORS:
             if self.level_db > start:
-                x0, x1 = self._x(start, w), self._x(min(end, self.level_db), w)
-                p.fillRect(QRectF(x0, 0, x1 - x0, h), QColor(color))
-        p.setPen(QPen(QColor(TEXT), 2))
-        hx = self._x(self.hold_db, w)
-        p.drawLine(QPointF(hx, 0), QPointF(hx, h))
-        p.setPen(QColor(BG))
+                y0, y1 = y(start), y(min(end, self.level_db))
+                p.fillRect(QRectF(bar.left(), y1, bar_w, y0 - y1), QColor(color))
+        if self.hold_db > self.FLOOR:
+            p.setPen(QPen(QColor(TEXT), 2))
+            hy = y(self.hold_db)
+            p.drawLine(QPointF(bar.left() - 2, hy), QPointF(bar.right() + 2, hy))
+        p.setPen(QPen(QColor(DIM), 1))
         for db in (-48, -36, -24, -12, -6):
-            x = self._x(db, w)
-            p.drawLine(QPointF(x, h - 6), QPointF(x, h))
-        p.setPen(QColor(TEXT))
-        p.drawText(QRectF(6, 0, w - 12, h), Qt.AlignVCenter | Qt.AlignRight, f"{self.hold_db:.0f} dB")
-        clip_rect = QRectF(w + 6, 0, clip_w, h)
-        p.fillRect(clip_rect, QColor("#d63a3a" if self.clipped else TRACK))
-        p.setPen(QColor(TEXT if self.clipped else MUTED))
-        p.drawText(clip_rect, Qt.AlignCenter, "CLIP")
+            ty = y(db)
+            p.drawLine(QPointF(bar.right() + 3, ty), QPointF(bar.right() + 6, ty))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         window = self.window()
@@ -320,23 +686,98 @@ class LevelMeter(QWidget):
             window.reset_clip_lights()
 
 
-class LayerList(QWidget):
-    """Base loop + overdub layers; undone layers greyed; the overdub in progress highlighted."""
+class MixerStrip(QWidget):
+    """One mixer column: name on top, a fader or meter, a readout underneath."""
+
+    def _assemble(self, name: str, body: QWidget, footer: QWidget, top: int = 0) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        title = QLabel(name)
+        title.setObjectName("stripTitle")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+        layout.addSpacing(top)
+        layout.addWidget(body, 1, Qt.AlignHCenter)
+        footer.setMinimumWidth(52)
+        layout.addWidget(footer, 0, Qt.AlignHCenter)
+
+
+class Fader(MixerStrip):
+    """A volume fader in dB. Click the number under it to reset."""
+
+    def __init__(self, name: str, lo: float, hi: float, reset: float, color: str, tooltip: str) -> None:
+        super().__init__()
+        self.slider = QSlider(Qt.Vertical)
+        self.slider.setRange(int(lo), int(hi))
+        self.slider.setPageStep(3)
+        self.slider.setFocusPolicy(Qt.NoFocus)
+        self.slider.setToolTip(tooltip)
+        self.slider.setMinimumHeight(120)
+        self.slider.setCursor(Qt.PointingHandCursor)
+        self.slider.setStyleSheet(f"QSlider::add-page:vertical {{ background:{color}; border-radius:3px; }}")
+        self.value = QPushButton()
+        self.value.setProperty("role", "value")
+        self.value.setFocusPolicy(Qt.NoFocus)
+        self.value.setToolTip(f"Reset to {db_text(reset)}")
+        self._assemble(name, self.slider, self.value, top=LevelMeter.LAMP + 6)
+        self.slider.valueChanged.connect(lambda v: self.value.setText(db_text(v)))
+        self.value.clicked.connect(lambda: self.slider.setValue(round(reset)))
+        self.slider.setValue(round(reset))
+        self.value.setText(db_text(self.slider.value()))
+
+
+class MeterStrip(MixerStrip):
+    def __init__(self, name: str, tooltip: str) -> None:
+        super().__init__()
+        self.meter = LevelMeter(tooltip)
+        self.readout = QLabel("—")
+        self.readout.setObjectName("readout")
+        self.readout.setAlignment(Qt.AlignCenter)
+        self._assemble(name, self.meter, self.readout)
+
+    def set_peak(self, peak: float, clipped: bool) -> None:
+        self.meter.set_peak(peak, clipped)
+        text = self.meter.readout()
+        if text != self.readout.text():
+            self.readout.setText(text)
+
+
+class LayerChips(QWidget):
+    """The base loop and overdub layers as chips; undone ones dashed, the overdub in progress orange."""
+
+    MAX_KEPT_SHOWN = 6
 
     def __init__(self) -> None:
         super().__init__()
-        self.layout_ = QVBoxLayout(self)
+        self.layout_ = QHBoxLayout(self)
         self.layout_.setContentsMargins(0, 0, 0, 0)
-        self.layout_.setSpacing(4)
+        self.layout_.setSpacing(6)
         title = QLabel("LAYERS")
-        title.setStyleSheet(f"color:{MUTED}; font-weight:bold; letter-spacing:1px;")
+        title.setObjectName("cardTitle")
         self.layout_.addWidget(title)
-        self.rows: list[QLabel] = []
+        self.layout_.addSpacing(4)
         self.empty = QLabel("Nothing recorded yet")
-        self.empty.setStyleSheet(f"color:{MUTED};")
+        self.empty.setStyleSheet(f"color:{DIM};")
         self.layout_.addWidget(self.empty)
         self.layout_.addStretch(1)
+        self.chips: list[QLabel] = []
         self._shown = None
+        self.setMinimumHeight(26)
+
+    def entries(self, layers: int, redo: int, overdubbing: bool) -> list[tuple[str, str, str]]:
+        """(text, style, tooltip) for each chip."""
+        out = [("Base", "chip", "The first loop")]
+        first = 1
+        if layers > self.MAX_KEPT_SHOWN:
+            first = layers - self.MAX_KEPT_SHOWN + 2
+            out.append((f"+{first - 1}", "chip", f"Overdubs 1–{first - 1}"))
+        out += [(f"Dub {i}", "chip", f"Overdub {i}") for i in range(first, layers + 1)]
+        if overdubbing:
+            out.append((f"●  Dub {layers + 1}", "chipRec", "Recording now · Space keeps it, U throws it away"))
+        after = layers + (2 if overdubbing else 1)
+        out += [(f"Dub {after + i}", "chipUndone", "Undone · R brings it back") for i in range(redo)]
+        return out
 
     def refresh(self, engine: Engine | None) -> None:
         if engine is None or not engine.loop_length:
@@ -346,26 +787,45 @@ class LayerList(QWidget):
         if key == self._shown:
             return
         self._shown = key
-        for row in self.rows:
-            row.hide()                      # deleteLater alone leaves it visible until later
-            self.layout_.removeWidget(row)
-            row.deleteLater()
-        self.rows = []
+        for chip in self.chips:
+            chip.hide()                      # deleteLater alone leaves it visible until later
+            self.layout_.removeWidget(chip)
+            chip.deleteLater()
+        self.chips = []
         self.empty.setVisible(key is None)
         if key is None:
             return
-        layers, redo, overdubbing = key
-        entries = [("Base loop", TEXT, "●")]
-        entries += [(f"Overdub {i + 1}", TEXT, "●") for i in range(layers)]
-        if overdubbing:
-            entries.append((f"Overdub {layers + 1}  (recording…)", STATE_COLORS[State.OVERDUBBING], "●"))
-        entries += [(f"Overdub {layers + i + 1}  (undone · R to redo)", MUTED, "○")
-                    for i in range(redo)]
-        for i, (text, color, dot) in enumerate(entries):
-            row = QLabel(f"{dot}  {text}")
-            row.setStyleSheet(f"color:{color}; font-size:15px;")
-            self.layout_.insertWidget(1 + i, row)
-            self.rows.append(row)
+        for i, (text, style, tip) in enumerate(self.entries(*key)):
+            chip = QLabel(text)
+            chip.setObjectName(style)
+            chip.setToolTip(tip)
+            self.layout_.insertWidget(2 + i, chip)
+            self.chips.append(chip)
+
+
+def card(title: str = "", horizontal: bool = False) -> tuple[QFrame, QVBoxLayout | QHBoxLayout]:
+    frame = QFrame()
+    frame.setObjectName("card")
+    layout = QHBoxLayout(frame) if horizontal else QVBoxLayout(frame)
+    layout.setContentsMargins(18, 14, 18, 16)
+    layout.setSpacing(12 if horizontal else 8)
+    if title:
+        label = QLabel(title.upper())
+        label.setObjectName("cardTitle")
+        layout.addWidget(label)
+    return frame, layout
+
+
+def field_label(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("field")
+    return label
+
+
+def separator() -> QFrame:
+    line = QFrame()
+    line.setObjectName("sep")
+    return line
 
 
 # ---- dialogs ------------------------------------------------------------------------
@@ -377,6 +837,8 @@ class AudioSettingsDialog(QDialog):
         self.setWindowTitle("Audio settings")
         self.devices = [d for d in devices if d.max_in >= 1 and d.max_out >= 1]
         form = QFormLayout(self)
+        form.setContentsMargins(22, 20, 22, 18)
+        form.setVerticalSpacing(10)
 
         self.device_box = QComboBox()
         for d in self.devices:
@@ -448,6 +910,8 @@ class CalibrationDialog(QDialog):
         self.setMinimumWidth(520)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
         self.play_radio = QRadioButton("Play along (no cable)")
         self.cable_radio = QRadioButton("Loopback cable")
         self.play_radio.setChecked(True)
@@ -558,6 +1022,27 @@ class CalibrationDialog(QDialog):
         super().done(code)
 
 
+
+class KeysDialog(QDialog):
+    """Every key, in a table (the Keys button in the top bar)."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard")
+        grid = QGridLayout(self)
+        grid.setContentsMargins(24, 20, 24, 20)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(8)
+        for row, (keys, action) in enumerate(KEY_ROWS):
+            chip = QLabel(keys)
+            chip.setObjectName("kbd")
+            grid.addWidget(chip, row, 0, Qt.AlignRight)
+            grid.addWidget(QLabel(action), row, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        grid.addWidget(buttons, len(KEY_ROWS), 0, 1, 2)
+
+
 # ---- main window ------------------------------------------------------------------
 
 class KeyFilter(QObject):
@@ -590,10 +1075,17 @@ class LooperWindow(QMainWindow):
         self.out_clip_light = ClipLight()
         self.drums: DrumDriver | None = DrumDriver(session.engine, cfg.drum_style) if session else None
         self._drum_row_shown = None
+        self._wide: bool | None = None
 
         self.setWindowTitle("Guitar Looper")
-        self.resize(920, 720)
+        self.setStyleSheet(stylesheet())
         self._build()
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        width = min(1440, int(avail.width() * 0.92)) if avail else 1280
+        height = min(920, int(avail.height() * 0.92)) if avail else 820
+        self.resize(max(width, 800), max(height, 600))
+        self._arrange(self.width() >= WIDE_MIN_WIDTH)
 
         self.clear_timer = QTimer(self, singleShot=True, interval=CLEAR_HOLD_MS)
         self.clear_timer.timeout.connect(self._clear_now)
@@ -616,188 +1108,163 @@ class LooperWindow(QMainWindow):
     # -- layout --
 
     def _build(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setFocusPolicy(Qt.NoFocus)
+        self.setCentralWidget(scroll)
         root = QWidget()
-        self.setCentralWidget(root)
+        root.setObjectName("root")
+        scroll.setWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 16, 16, 10)
-        outer.setSpacing(12)
+        outer.setContentsMargins(20, 12, 20, 18)
+        outer.setSpacing(14)
+        outer.addLayout(self._build_top_bar())
 
-        self.banner = QLabel()
-        self.banner.setAlignment(Qt.AlignCenter)
-        self.banner.setMinimumHeight(64)
-        outer.addWidget(self.banner)
+        self.session_card = self._build_session_card()
+        self.center = self._build_center()
+        self.mixer_card = self._build_mixer_card()
+        # Narrow window: Session over Mixer in their own scroll, so the transport never scrolls away.
+        self.side = QScrollArea()
+        self.side.setWidgetResizable(True)
+        self.side.setFrameShape(QFrame.NoFrame)
+        self.side.setFocusPolicy(Qt.NoFocus)
+        self.side.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_inner = QWidget()
+        side_inner.setObjectName("root")
+        self.side_layout = QVBoxLayout(side_inner)
+        self.side_layout.setContentsMargins(0, 0, 0, 0)
+        self.side_layout.setSpacing(16)
+        self.side.setWidget(side_inner)
+        self.side.setFixedWidth(372)
+        self.side.hide()
+        self.body = QGridLayout()
+        self.body.setSpacing(16)
+        outer.addLayout(self.body, 1)
+        self.setFocusPolicy(Qt.StrongFocus)
 
-        self.hint = QLabel()
-        self.hint.setAlignment(Qt.AlignCenter)
-        self.hint.setStyleSheet(f"color:{TEXT}; font-size:15px;")
-        outer.addWidget(self.hint)
+    def _build_top_bar(self) -> QHBoxLayout:
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        logo = QLabel("◉")
+        logo.setObjectName("logo")
+        title = QLabel("Guitar Looper")
+        title.setObjectName("appTitle")
+        self.device_label = QLabel()
+        self.device_label.setObjectName("pill")
+        self.device_label.setMinimumWidth(60)                   # may shrink in a narrow window
+        bar.addWidget(logo)
+        bar.addWidget(title)
+        bar.addSpacing(10)
+        bar.addWidget(self.device_label)
+        bar.addStretch(1)
 
-        middle = QHBoxLayout()
-        middle.setSpacing(24)
-        self.ring = LoopRing()
-        middle.addWidget(self.ring, 3)
-        side = QVBoxLayout()
-        self.layers = LayerList()
-        side.addWidget(self.layers, 1)
-        self.export_button = QPushButton("Export WAV…")
+        self.export_button = KeyButton("Export WAV…", "Ctrl+E", inline=True)
+        self.export_button.setToolTip("Save the loop as a WAV file")
         self.export_button.clicked.connect(self.export_wav)
-        self.export_button.setFocusPolicy(Qt.NoFocus)
-        side.addWidget(self.export_button)
-        middle.addLayout(side, 2)
-        outer.addLayout(middle, 1)
+        self.settings_button = KeyButton("Audio…", inline=True)
+        self.settings_button.setToolTip("Audio interface, guitar input and buffer size")
+        self.settings_button.clicked.connect(self.open_settings)
+        self.keys_button = KeyButton("Keys", "?", inline=True)
+        self.keys_button.setToolTip("Every keyboard shortcut")
+        self.keys_button.clicked.connect(lambda: KeysDialog(self).exec())
+        for b in (self.export_button, self.settings_button, self.keys_button):
+            b.setProperty("role", "ghost")
+            b.text_color = MUTED
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            bar.addWidget(b)
+        return bar
 
-        # Drums: a separate track next to the loop.
-        drums_row = QHBoxLayout()
-        drums_row.setSpacing(10)
-        self.drums_button = QPushButton()
-        self.drums_button.setToolTip("Drums on/off (D). While READY they play so you can jam; "
-                                     "Space then records from the next bar line.")
-        self.style_box = QComboBox()
-        for pattern in drum_presets.PRESETS:
-            self.style_box.addItem(pattern.name, pattern.key)
-        self.style_box.setToolTip("Groove. Changing it while the drums play switches on the next bar line.")
-        self.fill_button = QPushButton("Fill\nF")
-        self.fill_button.setToolTip("Play a fill in the next bar, then a crash on the downbeat (F)")
-        lo, hi = DRUM_VOLUME_RANGE_DB
-        self.drum_slider = QSlider(Qt.Horizontal)
-        self.drum_slider.setRange(int(lo), int(hi))
-        self.drum_slider.setPageStep(3)
-        self.drum_slider.setToolTip("Drum volume")
-        self.drum_label = QPushButton()
-        self.drum_label.setFlat(True)
-        self.drum_label.setMinimumWidth(70)
-        self.drum_label.setToolTip("Reset to -10 dB")
-        drums_title = QLabel("DRUMS")
-        drums_title.setStyleSheet(f"color:{MUTED}; font-weight:bold; letter-spacing:1px;")
-        drums_row.addWidget(drums_title)
-        drums_row.addWidget(self.drums_button, 2)
-        drums_row.addWidget(self.style_box, 3)
-        drums_row.addWidget(self.fill_button, 1)
-        drums_row.addWidget(QLabel("Volume"))
-        drums_row.addWidget(self.drum_slider, 3)
-        drums_row.addWidget(self.drum_label)
-        for w in (self.drums_button, self.style_box, self.fill_button, self.drum_slider, self.drum_label):
-            w.setFocusPolicy(Qt.NoFocus)
-        for b in (self.drums_button, self.fill_button):
-            b.setMinimumHeight(48)
-        self.drums_button.clicked.connect(self.toggle_drums)
-        self.fill_button.clicked.connect(self.play_fill)
-        self.style_box.currentIndexChanged.connect(self._drum_style_changed)
-        self.drum_slider.valueChanged.connect(self._drum_volume_changed)
-        self.drum_label.clicked.connect(lambda: self.drum_slider.setValue(-10))
-        outer.addLayout(drums_row)
+    def _build_session_card(self) -> QFrame:
+        frame, layout = card("Session")
+        layout.setSpacing(6)
 
-        # Transport: everything the keyboard does, for the mouse.
-        transport = QHBoxLayout()
-        transport.setSpacing(10)
-        self.main_button = QPushButton()
-        self.stop_button = QPushButton()
-        self.undo_button = QPushButton()
-        self.redo_button = QPushButton("↷  Redo\nR")
-        self.clear_button = QPushButton("✕  Clear\nhold Esc")
-        self.main_button.clicked.connect(lambda: self.engine and self.engine.press())
-        self.stop_button.clicked.connect(lambda: self.engine and self.engine.stop_play())
-        self.undo_button.clicked.connect(lambda: self.engine and self.engine.undo())
-        self.redo_button.clicked.connect(lambda: self.engine and self.engine.redo())
-        self.clear_button.clicked.connect(self._clear_clicked)
-        transport.addWidget(self.main_button, 3)
-        for b in (self.stop_button, self.undo_button, self.redo_button, self.clear_button):
-            transport.addWidget(b, 1)
-        for b in (self.main_button, self.stop_button, self.undo_button, self.redo_button, self.clear_button):
-            b.setFocusPolicy(Qt.NoFocus)      # Space must stay the footswitch, not "click" a button
-            b.setMinimumHeight(62)
-        for b in (self.stop_button, self.undo_button, self.redo_button, self.clear_button):
-            b.setStyleSheet("QPushButton { font-size:15px; }")
-        self.main_button.setToolTip("Same as the Space bar")
-        self._transport_shown = None
-        outer.addLayout(transport)
+        layout.addWidget(field_label("Tempo"))
+        tempo = QHBoxLayout()
+        tempo.setSpacing(8)
+        self.tempo_down = QPushButton("−")
+        self.tempo_up = QPushButton("+")
+        for b, step in ((self.tempo_down, -1), (self.tempo_up, 1)):
+            b.setProperty("role", "round")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip("Tempo −/+ 1 (the − and + keys)")
+            b.setAutoRepeat(True)
+            b.clicked.connect(lambda _=False, s=step: self.bpm_box.setValue(clamp_bpm(self.bpm_box.value() + s)))
+        self.bpm_box = TempoBox(decimals=1, minimum=30, maximum=300, singleStep=1)
+        self.bpm_box.setObjectName("bpm")
+        self.bpm_box.setAlignment(Qt.AlignCenter)
+        self.bpm_box.setMinimumSize(110, 48)
+        self.bpm_box.setToolTip("Click to type a tempo")
+        number = QVBoxLayout()
+        number.setSpacing(0)
+        number.addWidget(self.bpm_box)
+        unit = QLabel("BPM")
+        unit.setObjectName("unit")
+        unit.setAlignment(Qt.AlignCenter)
+        number.addWidget(unit)
+        self.tap_button = KeyButton("Tap", "T", inline=True)
+        self.tap_button.setToolTip("Tap the beat a few times (or press T)")
+        self.tap_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        tempo.addWidget(self.tempo_down)
+        tempo.addLayout(number, 1)
+        tempo.addWidget(self.tempo_up)
+        tempo.addSpacing(4)
+        tempo.addWidget(self.tap_button)
+        layout.addLayout(tempo)
+        layout.addSpacing(6)
 
-        meter_row = QHBoxLayout()
-        label = QLabel("Input")
-        label.setStyleSheet(f"color:{MUTED}; font-weight:bold;")
-        meter_row.addWidget(label)
-        self.meter = LevelMeter()
-        meter_row.addWidget(self.meter, 1)
-        self.out_clip = QLabel("OUT CLIP")
-        self.out_clip.setToolTip("Stacked layers got too loud and were limited. Play overdubs softer.")
-        meter_row.addWidget(self.out_clip)
-        outer.addLayout(meter_row)
+        layout.addWidget(field_label("Beats per bar"))
+        self.beats_box = Segmented([(str(n), n) for n in BEATS_PER_BAR_CHOICES])
+        layout.addWidget(self.beats_box)
+        layout.addSpacing(4)
+        layout.addWidget(field_label("Count-in"))
+        self.count_box = Segmented([("Off", 0), ("1 bar", 1), ("2 bars", 2)])
+        layout.addWidget(self.count_box)
+        layout.addSpacing(4)
+        layout.addWidget(field_label("First loop snaps to"))
+        self.snap_box = Segmented([("Bar", "bar"), ("Beat", "beat"), ("Off", "off")],
+                                  "Where the first loop's end lands when you press Space")
+        layout.addWidget(self.snap_box)
+        layout.addSpacing(8)
+        layout.addWidget(separator())
+        layout.addSpacing(4)
 
-        panel = QWidget()
-        panel.setObjectName("panel")
-        panel.setAttribute(Qt.WA_StyledBackground, True)
-        panel.setStyleSheet(f"#panel {{ background:{PANEL}; border-radius:8px; }}")
-        grid = QGridLayout(panel)
-        grid.setContentsMargins(12, 10, 12, 10)
-        grid.setHorizontalSpacing(14)
-
-        self.bpm_box = QDoubleSpinBox(decimals=1, minimum=30, maximum=300, singleStep=1)
-        self.bpm_box.setSuffix(" BPM")
-        self.tap_button = QPushButton("Tap")
-        self.beats_box = QComboBox()
-        for n in BEATS_PER_BAR_CHOICES:
-            self.beats_box.addItem(f"{n}/4", n)
-        self.count_box = QComboBox()
-        for n, text in ((0, "No count-in"), (1, "1 bar count-in"), (2, "2 bar count-in")):
-            self.count_box.addItem(text, n)
-        self.snap_box = QComboBox()
-        for mode, text in (("bar", "Snap to bar"), ("beat", "Snap to beat"), ("off", "No snapping")):
-            self.snap_box.addItem(text, mode)
-        self.click_rec_box = QCheckBox("Click while recording")
-        self.click_play_box = QCheckBox("Metronome while playing (K)")
-        self.monitor_box = QCheckBox("Monitor through app (M)")
+        self.click_rec_box = Toggle("Click while recording")
+        self.click_play_box = Toggle("Metronome while playing", "K")
+        self.monitor_box = Toggle("Hear guitar through app", "M")
         self.monitor_box.setToolTip("Hear the guitar through the computer. Your interface's "
                                     "direct monitor is better: it has no delay.")
+        for t in (self.click_rec_box, self.click_play_box, self.monitor_box):
+            layout.addWidget(t)
+        layout.addSpacing(4)
+        layout.addWidget(separator())
+        layout.addSpacing(4)
+
+        sync = QHBoxLayout()
+        sync.addWidget(field_label("Overdub sync"))
+        sync.addStretch(1)
         self.sync_box = QDoubleSpinBox(decimals=0, minimum=-200, maximum=200, singleStep=1)
-        self.sync_box.setPrefix("Overdub sync ")
         self.sync_box.setSuffix(" ms")
-        self.sync_box.setToolTip("If overdubs sound late, raise this ( ] key ); if early, lower it ( [ key ).")
-        self.settings_button = QPushButton("Audio settings…")
-        self.calibrate_button = QPushButton("Calibrate…")
-        self.calibrate_button.setToolTip("Measure the real delay so overdubs land exactly in time")
-
-        grid.addWidget(QLabel("Tempo"), 0, 0)
-        grid.addWidget(self.bpm_box, 0, 1)
-        grid.addWidget(self.tap_button, 0, 2)
-        grid.addWidget(self.beats_box, 0, 3)
-        grid.addWidget(self.count_box, 0, 4)
-        grid.addWidget(self.snap_box, 0, 5)
-        grid.addWidget(self.click_rec_box, 1, 0, 1, 2)
-        grid.addWidget(self.click_play_box, 1, 2, 1, 2)
-        grid.addWidget(self.monitor_box, 1, 4)
-        grid.addWidget(self.sync_box, 1, 5)
-        grid.addWidget(self.settings_button, 0, 6)
-        grid.addWidget(self.calibrate_button, 1, 6)
-
-        lo, hi = LOOP_VOLUME_RANGE_DB
-        self.volume_slider = QSlider(Qt.Horizontal)
-        self.volume_slider.setRange(int(lo), int(hi))
-        self.volume_slider.setPageStep(3)
-        self.volume_slider.setTickPosition(QSlider.TicksBelow)
-        self.volume_slider.setTickInterval(6)
-        self.volume_slider.setFocusPolicy(Qt.NoFocus)
-        self.volume_slider.setToolTip("Playback level of the loop, to match your live sound (↑ / ↓). "
-                                      "Click the number to reset to 0 dB.")
-        self.volume_label = QPushButton()
-        self.volume_label.setFlat(True)
-        self.volume_label.setFocusPolicy(Qt.NoFocus)
-        self.volume_label.setToolTip("Reset to 0 dB")
-        self.volume_label.setMinimumWidth(70)
-        grid.addWidget(QLabel("Loop volume"), 2, 0)
-        grid.addWidget(self.volume_slider, 2, 1, 1, 4)
-        grid.addWidget(self.volume_label, 2, 5, Qt.AlignLeft)
-        outer.addWidget(panel)
+        self.sync_box.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.sync_box.setMinimumSize(90, 32)
+        self.sync_box.setToolTip("If overdubs sound late, raise this ( ] key ); if early, lower it ( [ key ). "
+                                 "Calibrate… measures it for you.")
+        sync.addWidget(self.sync_box)
+        layout.addLayout(sync)
+        self.calibrate_button = KeyButton("Calibrate overdub timing…", inline=True)
+        self.calibrate_button.setToolTip("Measure the real delay so overdubs land exactly in time "
+                                         "(the loop must be cleared)")
+        self.calibrate_button.clicked.connect(self.open_calibration)
+        layout.addWidget(self.calibrate_button)
+        layout.addStretch(1)
 
         # Mouse-only controls never take keyboard focus (so Space stays the footswitch);
         # spin boxes take focus on click so numbers can be typed.
-        for w in (self.tap_button, self.beats_box, self.count_box, self.snap_box, self.click_rec_box,
-                  self.click_play_box, self.monitor_box, self.settings_button, self.calibrate_button):
-            w.setFocusPolicy(Qt.NoFocus)
         for w in (self.bpm_box, self.sync_box):
             w.setFocusPolicy(Qt.ClickFocus)
             w.setButtonSymbols(QDoubleSpinBox.NoButtons)   # type a value, or use the keys
             w.editingFinished.connect(lambda: self.setFocus())
-
         self.bpm_box.valueChanged.connect(self._bpm_changed)
         self.tap_button.clicked.connect(self.tap_tempo)
         self.beats_box.currentIndexChanged.connect(self._beats_changed)
@@ -807,21 +1274,143 @@ class LooperWindow(QMainWindow):
         self.click_play_box.toggled.connect(self._click_play_changed)
         self.monitor_box.toggled.connect(self._monitor_changed)
         self.sync_box.valueChanged.connect(self._sync_changed)
+        frame.setMinimumWidth(300)
+        return frame
+
+    def _build_center(self) -> QWidget:
+        center = QWidget()
+        layout = QVBoxLayout(center)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self.ring = LoopRing()
+        layout.addWidget(self.ring, 1)
+        self.layers = LayerChips()
+        layout.addWidget(self.layers)
+
+        # Transport: everything the keyboard does, for the mouse.
+        transport = QHBoxLayout()
+        transport.setSpacing(10)
+        self.main_button = KeyButton("", "Space")
+        self.main_button.big = True
+        self.main_button.text_color = "white"
+        self.main_button.setMinimumHeight(68)
+        self.main_button.setToolTip("Same as the Space bar")
+        self.stop_button = KeyButton("", "S")
+        self.undo_button = KeyButton("", "U")
+        self.redo_button = KeyButton("↷  Redo", "R")
+        self.clear_button = KeyButton("✕  Clear", "hold Esc")
+        self.clear_button.setToolTip("Clear the loop and all layers")
+        self.main_button.clicked.connect(lambda: self.engine and self.engine.press())
+        self.stop_button.clicked.connect(lambda: self.engine and self.engine.stop_play())
+        self.undo_button.clicked.connect(lambda: self.engine and self.engine.undo())
+        self.redo_button.clicked.connect(lambda: self.engine and self.engine.redo())
+        self.clear_button.clicked.connect(self._clear_clicked)
+        transport.addWidget(self.main_button, 2)
+        for b in (self.stop_button, self.undo_button, self.redo_button, self.clear_button):
+            b.setMinimumHeight(68)
+            transport.addWidget(b, 1)
+        self._transport_shown = None
+        layout.addLayout(transport)
+
+        self.hint = QLabel()
+        self.hint.setObjectName("hint")
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setMinimumHeight(24)
+        layout.addWidget(self.hint)
+
+        # Drums: a separate track next to the loop (its volume is in the mixer).
+        frame, row = card(horizontal=True)
+        row.setContentsMargins(18, 10, 12, 10)
+        title = QLabel("DRUMS")
+        title.setObjectName("cardTitle")
+        self.drums_button = KeyButton("", "D", inline=True)
+        self.drums_button.setMinimumHeight(40)
+        self.drums_button.setToolTip("Drums on/off (D). While READY they play so you can jam; "
+                                     "Space then records from the next bar line.")
+        self.style_box = QComboBox()
+        for pattern in drum_presets.PRESETS:
+            self.style_box.addItem(pattern.name, pattern.key)
+        self.style_box.setToolTip("Groove. Changing it while the drums play switches on the next bar line.")
+        self.style_box.setMinimumHeight(40)
+        self.style_box.setFocusPolicy(Qt.NoFocus)
+        self.style_box.setCursor(Qt.PointingHandCursor)
+        self.fill_button = KeyButton("Fill", "F", inline=True)
+        self.fill_button.setMinimumHeight(40)
+        self.fill_button.setToolTip("Play a fill in the next bar, then a crash on the downbeat (F)")
+        row.addWidget(title)
+        row.addWidget(self.drums_button, 2)
+        row.addWidget(self.style_box, 3)
+        row.addWidget(self.fill_button, 2)
+        self.drums_button.clicked.connect(self.toggle_drums)
+        self.fill_button.clicked.connect(self.play_fill)
+        self.style_box.currentIndexChanged.connect(self._drum_style_changed)
+        layout.addWidget(frame)
+        center.setMinimumWidth(420)
+        return center
+
+    def _build_mixer_card(self) -> QFrame:
+        frame, layout = card("Mixer")
+        strips = QHBoxLayout()
+        strips.setSpacing(4)
+        self.in_strip = MeterStrip("IN", "Guitar input level. Aim for peaks around -12 dB.")
+        self.meter = self.in_strip.meter
+        lo, hi = LOOP_VOLUME_RANGE_DB
+        self.loop_fader = Fader("LOOP", lo, hi, LOOP_RESET_DB, ACCENT,
+                                "Playback level of the loop, to match your live sound (↑ / ↓)")
+        lo, hi = DRUM_VOLUME_RANGE_DB
+        self.drum_fader = Fader("DRUMS", lo, hi, DRUM_RESET_DB, DRUM_COLOR, "Drum volume")
+        lo, hi = CLICK_VOLUME_RANGE_DB
+        self.click_fader = Fader("CLICK", lo, hi, CLICK_RESET_DB, CLICK_COLOR, "Metronome and count-in volume")
+        self.out_strip = MeterStrip("OUT", "What you hear. CLIP means stacked layers got too loud and "
+                                           "were turned down: play overdubs softer or lower the loop.")
+        self.out_meter = self.out_strip.meter
+        for strip in (self.in_strip, self.loop_fader, self.drum_fader, self.click_fader, self.out_strip):
+            strips.addWidget(strip, 1)
+        layout.addLayout(strips, 1)
+        self.volume_slider, self.volume_label = self.loop_fader.slider, self.loop_fader.value
+        self.drum_slider, self.drum_label = self.drum_fader.slider, self.drum_fader.value
+        self.click_slider = self.click_fader.slider
         self.volume_slider.valueChanged.connect(self._volume_changed)
-        self.volume_label.clicked.connect(lambda: self.volume_slider.setValue(0))
-        self.settings_button.clicked.connect(self.open_settings)
-        self.calibrate_button.clicked.connect(self.open_calibration)
+        self.drum_slider.valueChanged.connect(self._drum_volume_changed)
+        self.click_slider.valueChanged.connect(self._click_volume_changed)
+        frame.setMinimumWidth(320)
+        return frame
 
-        keys = QLabel(KEY_HELP)
-        keys.setWordWrap(True)
-        keys.setAlignment(Qt.AlignCenter)
-        keys.setStyleSheet(f"color:{MUTED}; font-size:12px;")
-        outer.addWidget(keys)
+    def _arrange(self, wide: bool) -> None:
+        """Three columns in a wide window; in a narrow one, Session sits on top of the Mixer."""
+        if wide == self._wide:
+            return
+        self._wide = wide
+        for w in (self.session_card, self.center, self.mixer_card, self.side):
+            self.body.removeWidget(w)
+        for w in (self.session_card, self.mixer_card):
+            self.side_layout.removeWidget(w)
+        for i in range(3):
+            self.body.setColumnStretch(i, 0)
+            self.body.setRowStretch(i, 0)
+        if wide:
+            self.body.addWidget(self.session_card, 0, 0)
+            self.body.addWidget(self.center, 0, 1)
+            self.body.addWidget(self.mixer_card, 0, 2)
+            self.body.setColumnStretch(1, 1)
+            self.body.setRowStretch(0, 1)
+            self.session_card.setMaximumWidth(340)
+            self.mixer_card.setMaximumWidth(380)
+            self.side.hide()
+        else:
+            self.side_layout.addWidget(self.session_card)
+            self.side_layout.addWidget(self.mixer_card, 1)     # the mixer takes the spare height
+            self.body.addWidget(self.center, 0, 0)
+            self.body.addWidget(self.side, 0, 1)
+            self.body.setColumnStretch(0, 1)
+            self.body.setRowStretch(0, 1)
+            self.session_card.setMaximumWidth(360)
+            self.mixer_card.setMaximumWidth(360)
+            self.side.show()
 
-        self.device_label = QLabel()
-        self.device_label.setStyleSheet(f"color:{MUTED};")
-        self.statusBar().addWidget(self.device_label, 1)
-        self.setFocusPolicy(Qt.StrongFocus)
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._arrange(self.width() >= WIDE_MIN_WIDTH)
 
     # -- controls <-> engine --
 
@@ -842,14 +1431,12 @@ class LooperWindow(QMainWindow):
             self.monitor_box.setChecked(e.monitor if e else self.cfg.monitor)
             offset = self.session.audio.latency_offset_ms if self.session else self.cfg.latency_offset_ms
             self.sync_box.setValue(offset)
-            volume = e.loop_volume_db if e else self.cfg.loop_volume_db
-            self.volume_slider.setValue(round(volume))
-            self._show_volume(volume)
+            self.volume_slider.setValue(round(e.loop_volume_db if e else self.cfg.loop_volume_db))
+            self.drum_slider.setValue(round(e.drum_volume_db if e else self.cfg.drum_volume_db))
+            click = e.click_volume if e else self.cfg.click_volume
+            self.click_slider.setValue(round(20 * math.log10(click)) if click > 0 else self.click_slider.minimum())
             style = self.drums.style if self.drums else self.cfg.drum_style
             self.style_box.setCurrentIndex(max(0, self.style_box.findData(style)))
-            drum_db = e.drum_volume_db if e else self.cfg.drum_volume_db
-            self.drum_slider.setValue(round(drum_db))
-            self._show_drum_volume(drum_db)
         finally:
             self._syncing_controls = False
 
@@ -881,21 +1468,17 @@ class LooperWindow(QMainWindow):
         if not self._syncing_controls and self.engine:
             self.engine.monitor = on
 
-    def _show_volume(self, db: float) -> None:
-        self.volume_label.setText(f"{db:+.0f} dB" if db else "0 dB")
-
     def _volume_changed(self, value: int) -> None:
-        self._show_volume(value)
         if not self._syncing_controls and self.engine:
             self.engine.loop_volume_db = value
 
-    def _show_drum_volume(self, db: float) -> None:
-        self.drum_label.setText(f"{db:+.0f} dB" if db else "0 dB")
-
     def _drum_volume_changed(self, value: int) -> None:
-        self._show_drum_volume(value)
         if not self._syncing_controls and self.engine:
             self.engine.drum_volume_db = value
+
+    def _click_volume_changed(self, value: int) -> None:
+        if not self._syncing_controls and self.engine:
+            self.engine.click_volume = 10 ** (value / 20)
 
     def _drum_style_changed(self) -> None:
         if self._syncing_controls:
@@ -1150,20 +1733,15 @@ class LooperWindow(QMainWindow):
         if self.drums:
             self.drums.update()
         state = e.state if e else State.IDLE
-        color = STATE_COLORS[state] if e else MUTED
-        title = STATE_TITLES[state] if e else "NO AUDIO"
-        self.banner.setText(title)
-        self.banner.setStyleSheet(
-            f"background:{color}; color:white; font-size:30px; font-weight:bold; "
-            f"letter-spacing:3px; border-radius:10px;")
 
         if self._note and time.monotonic() < self._note_until:
-            self.hint.setText(self._note)
+            hint = self._note
         else:
             self._note = ""
-            hint = STATE_HINTS[state] if e else "Open Audio settings to choose your interface"
+            hint = STATE_HINTS[state] if e else "Open Audio… to choose your interface"
             if e and state is State.IDLE and e.drums_playing:
                 hint = DRUMS_HINT
+        if hint != self.hint.text():
             self.hint.setText(hint)
 
         self.ring.engine = e
@@ -1173,35 +1751,45 @@ class LooperWindow(QMainWindow):
         now = time.monotonic()
         clipped_in, clipped_out = e.take_clips() if e else (False, False)
         in_lit = self.in_clip_light.update(clipped_in, now)
-        out_clip = self.out_clip_light.update(clipped_out, now)
-        self.meter.set_peak(e.take_input_peak() if e else 0.0, in_lit)
-        self.out_clip.setStyleSheet(
-            f"color:{'white' if out_clip else MUTED}; background:{'#d63a3a' if out_clip else 'transparent'};"
-            "padding:3px 6px; border-radius:4px; font-weight:bold;")
+        out_lit = self.out_clip_light.update(clipped_out, now)
+        self.in_strip.set_peak(e.take_input_peak() if e else 0.0, in_lit)
+        self.out_strip.set_peak(e.take_output_peak() if e else 0.0, out_lit)
 
         idle = bool(e) and state is State.IDLE
-        for w in (self.bpm_box, self.tap_button, self.beats_box, self.count_box, self.snap_box,
-                  self.calibrate_button):
-            w.setEnabled(idle)
+        for w in (self.bpm_box, self.tempo_down, self.tempo_up, self.tap_button, self.beats_box,
+                  self.count_box, self.snap_box, self.calibrate_button):
+            if w.isEnabled() != idle:
+                w.setEnabled(idle)
         has_loop = bool(e and e.loop_length)
-        self.export_button.setEnabled(has_loop)
+        if self.export_button.isEnabled() != has_loop:
+            self.export_button.setEnabled(has_loop)
         self._refresh_transport(transport_info(e))
         self._refresh_drum_row(e)
         if e and idle and abs(self.bpm_box.value() - e.bpm) > 0.05 and not self.bpm_box.hasFocus():
             self._syncing_controls = True
             self.bpm_box.setValue(e.bpm)
             self._syncing_controls = False
+        self._refresh_device(e)
 
+    def _refresh_device(self, e: Engine | None) -> None:
         if self.session:
             s = self.session
             ms = e.latency_samples / e.samplerate * 1000
-            text = (f"{s.device.name} · input {s.channel} · {e.samplerate / 1000:g} kHz · "
-                    f"overdub sync {ms:.0f} ms")
+            name = s.device.name.split(":")[0].strip() or s.device.name
+            text = f"●  {name}  ·  input {s.channel}  ·  {e.samplerate / 1000:g} kHz  ·  sync {ms:.0f} ms"
             if e.status_errors:
-                text += f" · {e.status_errors} dropout(s)"
-            self.device_label.setText(text)
+                text += f"  ·  {e.status_errors} dropout(s)"
+            tip = s.device.name
+            color = "#f5b83d" if e.status_errors else STATE_COLORS[State.PLAYING]
         else:
-            self.device_label.setText("No audio device")
+            text, tip, color = "●  No audio device", "Open Audio… to choose your interface", CLIP_COLOR
+        shown = (text, color)
+        if getattr(self, "_device_shown", None) == shown:
+            return
+        self._device_shown = shown
+        dot, rest = text[0], text[1:]
+        self.device_label.setText(f"<span style='color:{color}'>{dot}</span>{rest}")
+        self.device_label.setToolTip(tip)
 
     def _refresh_drum_row(self, e: Engine | None) -> None:
         on = bool(e and e.drums_on)
@@ -1212,12 +1800,14 @@ class LooperWindow(QMainWindow):
         self._drum_row_shown = shown
         has_engine, on, can_fill, pending = shown
         self.drums_button.setEnabled(has_engine)
-        self.drums_button.setText("■  Drums\nD" if on else "▶  Drums\nD")
+        self.drums_button.setText("■  Drums on" if on else "▶  Drums")
+        self.drums_button.text_color = "white" if on else TEXT
         self.drums_button.setStyleSheet(
-            f"QPushButton {{ background:{DRUM_COLOR}; color:white; font-weight:bold; border-radius:8px; }}"
-            if on else "")
+            f"QPushButton {{ background:{DRUM_COLOR}; border-color:{DRUM_COLOR}; }}"
+            f" QPushButton:hover {{ background:#b9a1fc; }}" if on else "")
         self.fill_button.setEnabled(can_fill and not pending)
-        self.fill_button.setText("Fill on next bar…" if pending else "Fill\nF")
+        self.fill_button.setText("Fill on next bar…" if pending else "Fill")
+        self.fill_button.update()
 
     def reset_clip_lights(self) -> None:
         if self.engine:
@@ -1231,16 +1821,20 @@ class LooperWindow(QMainWindow):
         self._transport_shown = t
         self.main_button.setText(t.main)
         self.main_button.setEnabled(t.main_enabled)
+        hover = QColor(t.main_color).lighter(115).name()
         self.main_button.setStyleSheet(
-            f"QPushButton {{ background:{t.main_color}; color:white; font-size:19px; font-weight:bold;"
-            f" border-radius:10px; }} QPushButton:disabled {{ background:{TRACK}; color:{MUTED}; }}"
-            f" QPushButton:pressed {{ background:{TEXT}; color:{BG}; }}")
+            f"QPushButton {{ background:{t.main_color}; border:1px solid {t.main_color}; border-radius:12px; }}"
+            f" QPushButton:hover {{ background:{hover}; }}"
+            f" QPushButton:pressed {{ background:{TEXT}; }}"
+            f" QPushButton:disabled {{ background:{RAISED}; border-color:{BORDER}; }}")
         self.stop_button.setText(t.stop)
         self.stop_button.setEnabled(t.stop_enabled)
         self.undo_button.setText(t.undo)
         self.undo_button.setEnabled(t.undo_enabled)
         self.redo_button.setEnabled(t.redo_enabled)
         self.clear_button.setEnabled(t.clear_enabled)
+        for b in (self.main_button, self.stop_button, self.undo_button):
+            b.update()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._close_session()
@@ -1273,18 +1867,19 @@ def qt_problem() -> str | None:
 
 
 def apply_dark_theme(app: QApplication) -> None:
+    """Fusion with the window's colors, so dialogs and menus match the stylesheet."""
     app.setStyle("Fusion")
     palette = QPalette()
     for role, color in (
-        (QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, "#2a3038"),
-        (QPalette.AlternateBase, TRACK), (QPalette.Text, TEXT), (QPalette.Button, "#333a44"),
-        (QPalette.ButtonText, TEXT), (QPalette.Highlight, "#3d7bd9"), (QPalette.HighlightedText, "white"),
-        (QPalette.ToolTipBase, PANEL), (QPalette.ToolTipText, TEXT), (QPalette.PlaceholderText, MUTED),
+        (QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, RAISED),
+        (QPalette.AlternateBase, SURFACE), (QPalette.Text, TEXT), (QPalette.Button, RAISED),
+        (QPalette.ButtonText, TEXT), (QPalette.Highlight, ACCENT_BG), (QPalette.HighlightedText, TEXT),
+        (QPalette.ToolTipBase, RAISED), (QPalette.ToolTipText, TEXT), (QPalette.PlaceholderText, MUTED),
+        (QPalette.Mid, BORDER), (QPalette.Dark, BG), (QPalette.Light, RAISED_HI),
     ):
         palette.setColor(role, QColor(color))
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(MUTED))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(MUTED))
-    palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor(MUTED))
+    for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
+        palette.setColor(QPalette.Disabled, role, QColor(DIM))
     app.setPalette(palette)
     font = app.font()
     font.setPointSize(max(font.pointSize(), 11))
