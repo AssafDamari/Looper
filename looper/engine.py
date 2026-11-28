@@ -50,6 +50,13 @@ MIN_LOOP_SECONDS = 0.25     # unsnapped loops shorter than this are treated as a
 FALLBACK_AFTER_RESTARTS = 1 # stalled restarts before switching the stream to high latency
 SILENT_LAYER_PEAK = 0.003   # ~-50 dBFS: overdubs with only interface noise are dropped, not committed
 SNAP_MODES = ("bar", "beat", "off")
+LOOP_VOLUME_RANGE_DB = (-12.0, 12.0)
+LIMITER_ATTACK_SECONDS = 0.001    # how fast the limiter turns down (ramp at the start of a block)
+LIMITER_RELEASE_SECONDS = 0.25    # how fast it recovers once the loud part has passed
+
+
+def db_to_gain(db: float) -> float:
+    return 10.0 ** (db / 20.0)
 
 
 class State(enum.Enum):
@@ -100,6 +107,7 @@ class Engine:
         click_volume: float = 0.5,
         click_while_recording: bool = True,
         click_while_playing: bool = False,
+        loop_volume_db: float = 0.0,
     ) -> None:
         if snap not in SNAP_MODES:
             raise ValueError(f"snap must be one of {SNAP_MODES}")
@@ -112,6 +120,8 @@ class Engine:
         self.click_volume = click_volume
         self.click_while_recording = click_while_recording
         self.click_while_playing = click_while_playing
+        self.loop_volume_db = loop_volume_db     # playback level of the loop (not the click)
+        self._limiter_gain = 1.0
         self._apply_tempo(bpm, beats_per_bar)
 
         self.buffer = np.zeros(int(samplerate * max_loop_seconds), dtype=np.float32)
@@ -145,6 +155,16 @@ class Engine:
 
     # ---- tempo -----------------------------------------------------------
 
+    @property
+    def loop_volume_db(self) -> float:
+        return self._loop_volume_db
+
+    @loop_volume_db.setter
+    def loop_volume_db(self, db: float) -> None:
+        lo, hi = LOOP_VOLUME_RANGE_DB
+        self._loop_volume_db = float(min(hi, max(lo, db)))
+        self.loop_gain = db_to_gain(self._loop_volume_db)
+
     def _apply_tempo(self, bpm: float, beats_per_bar: int) -> None:
         self.bpm = float(bpm)
         self.beats_per_bar = int(beats_per_bar)
@@ -174,6 +194,15 @@ class Engine:
     def set_tempo(self, bpm: float, beats_per_bar: int | None = None) -> None:
         """Change tempo. Ignored unless idle (the loop length depends on it)."""
         self.send(Command.SET_TEMPO, (bpm, beats_per_bar or self.beats_per_bar))
+
+    def take_clips(self) -> tuple[bool, bool]:
+        """(input, output) clipped since the last call. Clears both."""
+        clipped_in, clipped_out = self.input_clipped, self.output_clipped
+        if clipped_in:
+            self.input_clipped = False
+        if clipped_out:
+            self.output_clipped = False
+        return clipped_in, clipped_out
 
     def take_input_peak(self) -> float:
         peak, self.input_peak = self.input_peak, 0.0
@@ -273,10 +302,39 @@ class Engine:
 
         if self.monitor:
             out += guitar
-        if frames and float(np.max(np.abs(out))) > 1.0:
-            self.output_clipped = True
-            np.clip(out, -1.0, 1.0, out=out)
+        if frames:
+            self._limit(out)
         outdata[:] = out[:, np.newaxis]
+
+    def _limit(self, out: np.ndarray) -> None:
+        """Peak limiter: untouched below full scale; above it, turn down smoothly.
+
+        Per block: if the peak would exceed 1.0, the gain ramps down (within ~1 ms)
+        to exactly what fits, and later recovers over ~0.25 s. This keeps loud
+        stacked layers clean instead of chopping their peaks off. A final clip
+        catches anything inside the short attack ramp.
+        """
+        frames = len(out)
+        peak = float(np.max(np.abs(out)))
+        target = 1.0
+        if peak > 1.0:
+            target = 1.0 / peak
+            self.output_clipped = True
+        g0 = self._limiter_gain
+        if target < g0:
+            n = min(frames, max(1, int(self.samplerate * LIMITER_ATTACK_SECONDS)))
+            gains = np.full(frames, target, dtype=np.float32)
+            gains[:n] = np.linspace(g0, target, n, dtype=np.float32)
+            out *= gains
+            self._limiter_gain = target
+        elif g0 < 1.0:
+            step = 1.0 - math.exp(-frames / (self.samplerate * LIMITER_RELEASE_SECONDS))
+            g1 = min(target, g0 + (1.0 - g0) * step)
+            if g1 > 0.9999:
+                g1 = 1.0
+            out *= np.linspace(g0, g1, frames, dtype=np.float32)
+            self._limiter_gain = g1
+        np.clip(out, -1.0, 1.0, out=out)
 
     def _capture_first_take(self, guitar: np.ndarray, g0: int) -> None:
         frames = len(guitar)
@@ -322,6 +380,9 @@ class Engine:
             write_start = (g_start - self.latency_samples) % length
             for off, pos, n in ring_segments(write_start, frames, length):
                 current[pos:pos + n] += guitar[offset + off:offset + off + n]
+
+        if self.loop_gain != 1.0:
+            out[offset:] *= self.loop_gain
 
     def _clicks_on(self) -> bool:
         if self.state is State.COUNT_IN:

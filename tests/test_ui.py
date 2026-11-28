@@ -270,3 +270,50 @@ def test_transport_buttons_never_take_keyboard_focus(window):
     for b in (window.main_button, window.stop_button, window.undo_button,
               window.redo_button, window.clear_button):
         assert b.focusPolicy() == Qt.NoFocus
+
+
+def test_clip_lights_go_out_by_themselves(window, monkeypatch):
+    import looper.ui as ui_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(ui_mod.time, "monotonic", lambda: clock[0])
+    e = window.engine
+    e.input_clipped = e.output_clipped = True
+    window.refresh()
+    assert window.meter.clipped
+    assert "#d63a3a" in window.out_clip.styleSheet()
+    clock[0] += 2.0
+    window.refresh()
+    assert window.meter.clipped                         # still within 3 s
+    clock[0] += 1.5
+    window.refresh()
+    assert not window.meter.clipped                     # 3.5 s after: out
+    assert "#d63a3a" not in window.out_clip.styleSheet()
+
+
+def test_clicking_the_meter_resets_clip_lights_now(window):
+    e = window.engine
+    e.input_clipped = True
+    window.refresh()
+    assert window.meter.clipped
+    window.reset_clip_lights()
+    window.refresh()
+    assert not window.meter.clipped
+
+
+def test_loop_volume_slider_and_keys(window, tmp_path):
+    e = window.engine
+    window.volume_slider.setValue(5)
+    assert e.loop_volume_db == 5
+    assert window.volume_label.text() == "+5 dB"
+    key(window, Qt.Key_Up)
+    assert e.loop_volume_db == 6
+    key(window, Qt.Key_Down)
+    key(window, Qt.Key_Down)
+    assert e.loop_volume_db == 4
+    window.volume_label.click()                         # reset
+    assert e.loop_volume_db == 0 and window.volume_label.text() == "0 dB"
+    window.volume_slider.setValue(-3)
+    window.close()
+    saved = (tmp_path / "guitar-looper" / "config.json").read_text()
+    assert '"loop_volume_db": -3.0' in saved

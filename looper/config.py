@@ -32,6 +32,7 @@ class Config:
     click_volume: float = 0.5
     click_while_recording: bool = True # keep the click going during the first take
     click_while_playing: bool = False  # metronome during playback (toggle with k)
+    loop_volume_db: float = 0.0        # loop playback level, -12..+12 dB
 
 
 def load(path: Path | None = None) -> Config:

@@ -109,6 +109,7 @@ def open_session(cfg: Config, server: str, devices: list[Device]) -> Session:
         click_volume=cfg.click_volume,
         click_while_recording=cfg.click_while_recording,
         click_while_playing=cfg.click_while_playing,
+        loop_volume_db=cfg.loop_volume_db,
     )
     try:
         audio = AudioIO(
@@ -156,3 +157,4 @@ def remember(cfg: Config, session: Session) -> None:
     cfg.click_volume = engine.click_volume
     cfg.click_while_recording = engine.click_while_recording
     cfg.click_while_playing = engine.click_while_playing
+    cfg.loop_volume_db = engine.loop_volume_db

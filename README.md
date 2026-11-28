@@ -37,6 +37,7 @@ safe.
 | hold **Esc** 1 s | Clear | Erase the loop and start over |
 | **+ / −** | Tempo box | Tempo (only while Ready) |
 | **T** | Tap | Tap the tempo |
+| **↑ / ↓** | Loop volume | Loop playback level, −12 to +12 dB (click the number to reset) |
 | **K** | Metronome while playing | Click on/off during playback |
 | **M** | Monitor through app | Hear the guitar through the computer (see below) |
 | **[ / ]** | Overdub sync | Nudge overdub timing 1 ms earlier or later |
@@ -54,9 +55,23 @@ Settings: *Snap to bar / beat / no snapping*, *beats per bar*, *count-in length*
 interface). It has no delay. *Monitor through app* also works, but adds a few
 milliseconds.
 
+**Loop quieter than your live playing?** That's normal with an amp or interface whose
+live sound follows its volume knob. The recording arrives over USB at a fixed, lower
+level and comes back through the USB playback path. Raise **Loop volume** (↑) until the
+loop matches your live sound. Recordings usually have plenty of headroom, so +6 to +12 dB
+is fine. If stacked layers get too loud, a limiter turns them down smoothly instead of
+distorting, and OUT CLIP lights to tell you.
+
 **Input level:** set the gain on the interface so your loudest playing peaks around
-−12 dB on the Input meter. If the red CLIP light comes on, turn the gain down. Click the
-meter to reset the light.
+−12 dB on the Input meter.
+
+**Clip lights:** they light red when the sound is too loud. Each goes out by itself 3 seconds
+after the last overload. Click the meter to turn them off sooner.
+
+- **CLIP** (next to the meter): the guitar is too loud going in. Turn the gain down on the
+  interface.
+- **OUT CLIP:** the stacked layers are too loud coming out. Play overdubs softer, or undo
+  the one that pushed it over.
 
 ## Calibrating overdub timing
 
@@ -105,7 +120,8 @@ Checklist for the Ubuntu 26.04 laptop (PipeWire), or any new install:
 | Wrong interface or no input | **Audio settings…** in the app, or `.venv/bin/python -m looper --list-devices` |
 | "doesn't support 48000 Hz" | Fine. Some interfaces only run at 44.1 kHz and the app switches automatically |
 | Overdubs late or early | Calibrate, or nudge with `[` `]` |
-| OUT CLIP lights up | Stacked layers got too loud. Play overdubs a little softer |
+| OUT CLIP keeps lighting up | Stacked layers are too loud and the limiter is working. Lower Loop volume (↓) or play overdubs softer |
+| Loop is quieter than playing live | Raise Loop volume (↑). See "Loop quieter than your live playing?" above |
 | Window says "not available", terminal version starts instead | The message says how to fix it. Usually re-run `./install.sh` |
 
 Settings are saved in `~/.config/guitar-looper/config.json`. Delete that file to

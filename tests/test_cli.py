@@ -32,3 +32,27 @@ def test_tap_tempo():
     assert tapper.tap(11.0) == 120.0
     assert tapper.tap(20.0) is None         # long pause starts over
     assert tapper.tap(20.6) == 100.0
+
+
+def test_arrow_keys_are_read_as_one_key(monkeypatch):
+    import io
+    import os
+
+    from looper import cli
+
+    r, w = os.pipe()
+    os.write(w, b"\x1b[A\x1b[Bx\x1b[C")
+    os.close(w)
+    stream = io.TextIOWrapper(io.FileIO(r, "rb"), encoding="utf-8")
+    monkeypatch.setattr(cli.sys, "stdin", stream)
+    assert [cli.read_key() for _ in range(4)] == ["UP", "DOWN", "x", ""]
+
+
+def test_volume_keys_and_unknown_keys(monkeypatch):
+    from looper.cli import TapTempo, handle_key
+
+    engine = Engine(samplerate=8000, max_loop_seconds=1)
+    assert handle_key("UP", engine, None, TapTempo(), 0.0) == "loop volume +1 dB"
+    assert handle_key("DOWN", engine, None, TapTempo(), 0.0) == "loop volume 0 dB"
+    assert handle_key("", engine, None, TapTempo(), 0.0) == ""       # unknown escape sequence
+    assert engine.bpm == 100.0 and engine.loop_volume_db == 0.0

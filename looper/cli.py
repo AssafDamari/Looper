@@ -7,7 +7,8 @@ Keys:
   + / -   tempo +/- 1 BPM (while ready)   t   tap tempo (while ready)
   b       beats per bar (while ready)     g   snap: bar / beat / off (while ready)
   k       metronome during playback       m   play the guitar through the app
-  [ / ]   overdub timing -/+ 1 ms         q   quit
+  [ / ]   overdub timing -/+ 1 ms         up / down   loop volume +/- 1 dB
+  q       quit
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from . import config as config_mod
 from .devices import Device
 from .engine import SNAP_MODES, AudioIO, Engine, State
 from .calibrate import MODES, Calibrator, offset_for
+from .cliplight import ClipLight
 from .session import SessionError, open_session, pick_devices, prepare_audio, remember
 
 METER_WIDTH = 20
@@ -49,7 +51,7 @@ KEY_NOTES = {
 HELP = """\
 Space = count-in + record / close loop / overdub on-off   u = undo   r = redo
 s = stop/play   c = clear   + - = tempo   t = tap tempo   b = beats/bar   g = snap
-k = metronome while playing   m = monitor   [ ] = overdub timing   q = quit
+k = metronome while playing   m = monitor   [ ] = overdub timing   up/down = loop volume   q = quit
 """
 
 
@@ -134,7 +136,8 @@ def where(engine: Engine) -> str:
     return ""
 
 
-def status_line(engine: Engine, peak: float, width: int = 80, note: str = "") -> str:
+def status_line(engine: Engine, peak: float, width: int = 80, note: str = "",
+                clips: tuple[bool, bool] | None = None) -> str:
     """One status line that always fits in ``width`` columns.
 
     It must never wrap: ``\\r`` only returns to the start of the current screen
@@ -157,9 +160,10 @@ def status_line(engine: Engine, peak: float, width: int = 80, note: str = "") ->
         parts.append(layers)
     if engine.click_while_playing and state is not State.IDLE:
         parts.append("click")
-    if engine.input_clipped:
+    clip_in, clip_out = clips if clips is not None else (engine.input_clipped, engine.output_clipped)
+    if clip_in:
         parts.append("IN-CLIP!")
-    if engine.output_clipped:
+    if clip_out:
         parts.append("OUT-CLIP!")
     if engine.monitor:
         parts.append("mon")
@@ -288,8 +292,28 @@ def run_calibration(session, mode) -> bool:
     return True
 
 
+ESCAPE_KEYS = {"\x1b[A": "UP", "\x1b[B": "DOWN", "\x1bOA": "UP", "\x1bOB": "DOWN"}
+
+
+def read_key() -> str:
+    """One key press. Arrow keys arrive as escape sequences (ESC [ A) and are returned
+    as 'UP'/'DOWN'; other sequences are swallowed whole so their '[' isn't taken as
+    the timing key."""
+    key = sys.stdin.read(1)
+    if key != "\x1b":
+        return key
+    seq = key
+    while len(seq) < 8 and select.select([sys.stdin], [], [], 0.01)[0]:
+        seq += sys.stdin.read(1)
+        if seq[-1].isalpha() or seq[-1] == "~":
+            break
+    return ESCAPE_KEYS.get(seq, "")
+
+
 def handle_key(key: str, engine: Engine, audio: AudioIO, tapper: TapTempo, now: float) -> str | None:
     """Act on one key. Returns a short note to show, or None to quit."""
+    if not key:
+        return ""            # an unknown escape sequence: ignore (note "" is "in" every string)
     lower = key.lower()
     idle = engine.state is State.IDLE
     if key == " ":
@@ -307,6 +331,10 @@ def handle_key(key: str, engine: Engine, audio: AudioIO, tapper: TapTempo, now: 
     elif lower == "k":
         engine.click_while_playing = not engine.click_while_playing
         return f"metronome {'on' if engine.click_while_playing else 'off'}"
+    elif key in ("UP", "DOWN"):
+        engine.loop_volume_db = engine.loop_volume_db + (1 if key == "UP" else -1)
+        db = engine.loop_volume_db
+        return f"loop volume {db:+.0f} dB" if db else "loop volume 0 dB"
     elif key in "[]":
         step = 1.0 if key == "]" else -1.0
         audio.set_latency_offset(audio.latency_offset_ms + step)
@@ -347,6 +375,7 @@ def run_terminal(engine: Engine, audio: AudioIO) -> None:
     next_stall_check = time.monotonic() + 1.0
     note, note_until = "", 0.0
     tapper = TapTempo()
+    in_light, out_light = ClipLight(), ClipLight()
     try:
         with audio:
             while True:
@@ -356,7 +385,7 @@ def run_terminal(engine: Engine, audio: AudioIO) -> None:
                     next_stall_check = now + 1.0
                 ready, _, _ = select.select([sys.stdin], [], [], 0.02)
                 if ready:
-                    key = sys.stdin.read(1)
+                    key = read_key()
                     result = handle_key(key, engine, audio, tapper, time.monotonic())
                     if result is None:
                         break
@@ -366,7 +395,10 @@ def run_terminal(engine: Engine, audio: AudioIO) -> None:
                 if note and time.monotonic() > note_until:
                     note = ""
                 width = shutil.get_terminal_size((80, 24)).columns
-                sys.stdout.write("\r" + status_line(engine, shown_peak, width, note) + "\x1b[K")
+                clipped_in, clipped_out = engine.take_clips()
+                now = time.monotonic()
+                clips = (in_light.update(clipped_in, now), out_light.update(clipped_out, now))
+                sys.stdout.write("\r" + status_line(engine, shown_peak, width, note, clips) + "\x1b[K")
                 sys.stdout.flush()
     except KeyboardInterrupt:
         pass

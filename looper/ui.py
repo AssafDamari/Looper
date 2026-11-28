@@ -42,16 +42,18 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from . import config as config_mod
+from .cliplight import CLIP_HOLD_SECONDS, ClipLight
 from .calibrate import LOOPBACK, PLAY_ALONG, CalibrationResult, Calibrator, offset_for
 from .cli import BEATS_PER_BAR_CHOICES, TapTempo, apply_args, build_parser, clamp_bpm
 from .devices import Device
-from .engine import Engine, State
+from .engine import LOOP_VOLUME_RANGE_DB, Engine, State
 from .session import Session, SessionError, open_session, prepare_audio, remember
 
 FPS = 30
@@ -83,7 +85,7 @@ STATE_HINTS = {
     State.STOPPED: "Space or S: play   ·   hold Esc: clear",
 }
 KEY_HELP = ("Space record / overdub · U undo · R redo · S stop/play · hold Esc clear · "
-            "+/− tempo · T tap · K metronome · M monitor · [ ] sync · Ctrl+E export")
+            "+/− tempo · T tap · ↑↓ loop volume · K metronome · M monitor · [ ] sync · Ctrl+E export")
 
 BG = "#16191d"
 PANEL = "#1f2328"
@@ -258,7 +260,9 @@ class LevelMeter(QWidget):
         self._hold_until = 0.0
         self.clipped = False
         self.setMinimumHeight(26)
-        self.setToolTip("Guitar input level. Aim for peaks around -12 dB. Click to reset the clip light.")
+        self.setToolTip(f"Guitar input level. Aim for peaks around -12 dB. CLIP lights when the input "
+                        f"overloads and goes out {CLIP_HOLD_SECONDS:g} s after the last overload "
+                        "(or click to reset it now).")
 
     def set_peak(self, peak: float, clipped: bool) -> None:
         db = 20 * math.log10(peak) if peak > 0 else self.FLOOR
@@ -298,9 +302,8 @@ class LevelMeter(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         window = self.window()
-        if isinstance(window, LooperWindow) and window.engine:
-            window.engine.input_clipped = False
-            window.engine.output_clipped = False
+        if isinstance(window, LooperWindow):
+            window.reset_clip_lights()
 
 
 class LayerList(QWidget):
@@ -569,6 +572,8 @@ class LooperWindow(QMainWindow):
         self.tapper = TapTempo()
         self._note, self._note_until = "", 0.0
         self._syncing_controls = False
+        self.in_clip_light = ClipLight()
+        self.out_clip_light = ClipLight()
 
         self.setWindowTitle("Guitar Looper")
         self.resize(920, 720)
@@ -706,6 +711,24 @@ class LooperWindow(QMainWindow):
         grid.addWidget(self.sync_box, 1, 5)
         grid.addWidget(self.settings_button, 0, 6)
         grid.addWidget(self.calibrate_button, 1, 6)
+
+        lo, hi = LOOP_VOLUME_RANGE_DB
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(int(lo), int(hi))
+        self.volume_slider.setPageStep(3)
+        self.volume_slider.setTickPosition(QSlider.TicksBelow)
+        self.volume_slider.setTickInterval(6)
+        self.volume_slider.setFocusPolicy(Qt.NoFocus)
+        self.volume_slider.setToolTip("Playback level of the loop, to match your live sound (↑ / ↓). "
+                                      "Click the number to reset to 0 dB.")
+        self.volume_label = QPushButton()
+        self.volume_label.setFlat(True)
+        self.volume_label.setFocusPolicy(Qt.NoFocus)
+        self.volume_label.setToolTip("Reset to 0 dB")
+        self.volume_label.setMinimumWidth(70)
+        grid.addWidget(QLabel("Loop volume"), 2, 0)
+        grid.addWidget(self.volume_slider, 2, 1, 1, 4)
+        grid.addWidget(self.volume_label, 2, 5, Qt.AlignLeft)
         outer.addWidget(panel)
 
         # Mouse-only controls never take keyboard focus (so Space stays the footswitch);
@@ -727,6 +750,8 @@ class LooperWindow(QMainWindow):
         self.click_play_box.toggled.connect(self._click_play_changed)
         self.monitor_box.toggled.connect(self._monitor_changed)
         self.sync_box.valueChanged.connect(self._sync_changed)
+        self.volume_slider.valueChanged.connect(self._volume_changed)
+        self.volume_label.clicked.connect(lambda: self.volume_slider.setValue(0))
         self.settings_button.clicked.connect(self.open_settings)
         self.calibrate_button.clicked.connect(self.open_calibration)
 
@@ -760,6 +785,9 @@ class LooperWindow(QMainWindow):
             self.monitor_box.setChecked(e.monitor if e else self.cfg.monitor)
             offset = self.session.audio.latency_offset_ms if self.session else self.cfg.latency_offset_ms
             self.sync_box.setValue(offset)
+            volume = e.loop_volume_db if e else self.cfg.loop_volume_db
+            self.volume_slider.setValue(round(volume))
+            self._show_volume(volume)
         finally:
             self._syncing_controls = False
 
@@ -790,6 +818,14 @@ class LooperWindow(QMainWindow):
     def _monitor_changed(self, on: bool) -> None:
         if not self._syncing_controls and self.engine:
             self.engine.monitor = on
+
+    def _show_volume(self, db: float) -> None:
+        self.volume_label.setText(f"{db:+.0f} dB" if db else "0 dB")
+
+    def _volume_changed(self, value: int) -> None:
+        self._show_volume(value)
+        if not self._syncing_controls and self.engine:
+            self.engine.loop_volume_db = value
 
     def _sync_changed(self, value: float) -> None:
         if not self._syncing_controls and self.session:
@@ -961,6 +997,10 @@ class LooperWindow(QMainWindow):
             else:
                 step = 1 if key in (Qt.Key_Plus, Qt.Key_Equal) else -1
                 self.bpm_box.setValue(clamp_bpm(self.bpm_box.value() + step))
+        elif key in (Qt.Key_Up, Qt.Key_Down):
+            step = 1 if key == Qt.Key_Up else -1
+            self.volume_slider.setValue(self.volume_slider.value() + step)
+            self.note(f"Loop volume {self.volume_label.text()}")
         elif key in (Qt.Key_BracketLeft, Qt.Key_BracketRight):
             step = 1 if key == Qt.Key_BracketRight else -1
             self.sync_box.setValue(self.sync_box.value() + step)
@@ -998,11 +1038,11 @@ class LooperWindow(QMainWindow):
         self.ring.update()
         self.layers.refresh(e)
 
-        if e:
-            self.meter.set_peak(e.take_input_peak(), e.input_clipped)
-        else:
-            self.meter.set_peak(0.0, False)
-        out_clip = bool(e and e.output_clipped)
+        now = time.monotonic()
+        clipped_in, clipped_out = e.take_clips() if e else (False, False)
+        in_lit = self.in_clip_light.update(clipped_in, now)
+        out_clip = self.out_clip_light.update(clipped_out, now)
+        self.meter.set_peak(e.take_input_peak() if e else 0.0, in_lit)
         self.out_clip.setStyleSheet(
             f"color:{'white' if out_clip else MUTED}; background:{'#d63a3a' if out_clip else 'transparent'};"
             "padding:3px 6px; border-radius:4px; font-weight:bold;")
@@ -1029,6 +1069,12 @@ class LooperWindow(QMainWindow):
             self.device_label.setText(text)
         else:
             self.device_label.setText("No audio device")
+
+    def reset_clip_lights(self) -> None:
+        if self.engine:
+            self.engine.take_clips()
+        self.in_clip_light.reset()
+        self.out_clip_light.reset()
 
     def _refresh_transport(self, t: Transport) -> None:
         if t == self._transport_shown:

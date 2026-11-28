@@ -243,6 +243,12 @@ Installing from source on the laptop is more reliable.
    first-run checklist for the 26.04 laptop.
    **Still to do on the laptop:** run the checklist. The PipeWire path, Wayland, and
    Python 3.13/3.14 have only been tested in theory.
+   After milestone 6: clip lights switch off 3 s after the last overload. A Loop
+   volume control (−12..+12 dB, ↑/↓) handles the F15i case, where the live sound
+   follows the amp's volume knob but the USB recording arrives around −20 dBFS. The
+   hard clip was replaced by a block-based peak limiter (unity below full scale,
+   ~1 ms attack, ~0.25 s release). The terminal now reads arrow keys as whole escape
+   sequences.
 7. Nice-to-haves (later): WAV export, per-layer volume/mute, multiply loop length
    (×2), MIDI footswitch support, save/load sessions.
 
