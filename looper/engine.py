@@ -31,8 +31,15 @@ stay in time. Audio from just past ``L`` is crossfaded into the loop start
 (``XFADE_SECONDS``) so the seam doesn't click; anything later is dropped.
 
 Storage: the first take is recorded into ``buffer``; ``mix`` is the view
-``buffer[:L]`` holding the base loop plus all active overdub layers. Overdubs
-are summed into ``current`` and added to ``mix`` on commit; undo subtracts.
+``buffer[:L]`` holding the base loop plus all active overdub layers. An overdub
+is written into ``mix`` as it is recorded (so keeping it costs nothing) and,
+for undo, also summed into ``current``, which becomes its layer.
+
+Undo, redo and discarding an overdub add or subtract a whole layer. That is too
+much work for one audio block on a slow machine, so it is done in slices
+(``MIX_UPDATE_SAMPLES`` per block), starting at the playhead: the part about to
+be heard is always already updated. While stopped (output silent), and when
+playback restarts from the top, the rest is done at once.
 
 Drums
 -----
@@ -71,6 +78,7 @@ LIMITER_RELEASE_SECONDS = 0.25    # how fast it recovers once the loud part has 
 DRUM_VOLUME_RANGE_DB = (-30.0, 6.0)
 DRUM_FADE_OUT_SECONDS = 0.003     # fade before a drum jump (groove change, fill, restart)...
 DRUM_FADE_IN_SECONDS = 0.001      # ...and after it (short, to keep the next hit's attack)
+MIX_UPDATE_SAMPLES = 1 << 15      # per block, when undo/redo add or remove a layer (~0.7 s at 48 kHz)
 
 
 def db_to_gain(db: float) -> float:
@@ -152,6 +160,9 @@ class Engine:
         self.current: np.ndarray | None = None   # overdub being recorded
         self.layers: list[np.ndarray] = []       # committed overdubs, oldest first
         self.redo_layers: list[np.ndarray] = []  # undone overdubs, most recent last
+        self._overdub_peak = 0.0                 # loudest input written into ``current``
+        self._block_peak = 0.0                   # loudest input sample of the block being processed
+        self._mix_jobs: list[list] = []          # [layer, sign, start, done]: layers being added/removed
 
         self._scratch = np.zeros(8192, dtype=np.float32)
         self._xfade = max(1, int(samplerate * XFADE_SECONDS))
@@ -360,9 +371,14 @@ class Engine:
         frames = len(indata)
         self.blocks_processed += 1
         self._apply_commands()
+        if self._mix_jobs:
+            # Stopped (and not monitoring): the output is silent, so finish at once.
+            quiet = self.state is State.STOPPED and not self.monitor
+            self._run_mix_jobs(budget=None if quiet else MIX_UPDATE_SAMPLES)
 
         guitar = indata[:, self.input_channel]
         peak = float(np.max(np.abs(guitar))) if frames else 0.0
+        self._block_peak = peak
         if peak > self.input_peak:
             self.input_peak = peak
         if peak >= 0.999:
@@ -475,14 +491,16 @@ class Engine:
             out[offset + off:offset + off + n] = self.mix[pos:pos + n]
 
         if self.state is State.OVERDUBBING:
-            current = self.current
-            # Hear earlier passes of this overdub...
-            for off, pos, n in ring_segments(start, frames, length):
-                out[offset + off:offset + off + n] += current[pos:pos + n]
-            # ...and record this pass where it lines up with what was heard.
+            # Record this pass where it lines up with what was heard: into the
+            # mix (heard on the next pass) and into the layer kept for undo.
+            current, mix = self.current, self.mix
             write_start = (g_start - self.latency_samples) % length
             for off, pos, n in ring_segments(write_start, frames, length):
-                current[pos:pos + n] += guitar[offset + off:offset + off + n]
+                played = guitar[offset + off:offset + off + n]
+                mix[pos:pos + n] += played
+                current[pos:pos + n] += played
+            if self._block_peak > self._overdub_peak:
+                self._overdub_peak = self._block_peak
 
         if self.loop_gain != 1.0:
             out[offset:] *= self.loop_gain
@@ -724,6 +742,7 @@ class Engine:
                 self._choose_loop_length(self.grid)
         elif state is State.PLAYING:
             self.current = np.zeros(self.loop_length, dtype=np.float32)
+            self._overdub_peak = 0.0
             self.state = State.OVERDUBBING
         elif state is State.OVERDUBBING:
             self._commit_overdub()
@@ -778,6 +797,8 @@ class Engine:
             self._resume()
 
     def _resume(self) -> None:
+        if self._mix_jobs:
+            self._run_mix_jobs(budget=None)   # playback restarts from the top, not where they started
         top = self.loop_length                # top of the loop...
         if self._drums is not None:
             track = self._drums.track_for(self.loop_length)
@@ -792,26 +813,76 @@ class Engine:
     def _on_undo(self) -> None:
         if self.state is State.OVERDUBBING:
             # Undo during an overdub throws away the overdub in progress.
+            self._update_mix(self.current, -1)
             self.current = None
             self.state = State.PLAYING
         elif self.state in (State.PLAYING, State.STOPPED) and self.layers:
             layer = self.layers.pop()
-            self.mix -= layer
+            self._update_mix(layer, -1)
             self.redo_layers.append(layer)
 
     def _on_redo(self) -> None:
         if self.state in (State.PLAYING, State.STOPPED) and self.redo_layers:
             layer = self.redo_layers.pop()
-            self.mix += layer
+            self._update_mix(layer, +1)
             self.layers.append(layer)
 
     def _commit_overdub(self) -> None:
+        """Keep the overdub. It is already in the mix; this only makes it an undo step."""
         layer, self.current = self.current, None
-        if layer is None or float(np.max(np.abs(layer))) < SILENT_LAYER_PEAK:
-            return   # nothing was played: don't create an empty undo step
-        self.mix += layer
+        if layer is None:
+            return
+        if self._overdub_peak < SILENT_LAYER_PEAK:
+            self._update_mix(layer, -1)   # nothing was played: don't create an empty undo step
+            return
         self.layers.append(layer)
         self.redo_layers.clear()
+
+    @property
+    def mix_pending(self) -> bool:
+        """An undo/redo is still being applied to ``mix`` (a fraction of a second per minute of loop)."""
+        return bool(self._mix_jobs)
+
+    def settled_mix(self) -> np.ndarray:
+        """A copy of ``mix`` with pending undo/redo already applied.
+
+        Call it from another thread only while the audio thread isn't running
+        (or nothing is pending): it reads the jobs the audio thread advances.
+        """
+        out = self.mix.copy()
+        length = self.loop_length
+        for layer, sign, start, done in list(self._mix_jobs):
+            start = 0 if start is None else start
+            for _, pos, n in ring_segments((start + done) % length, length - done, length):
+                out[pos:pos + n] += sign * layer[pos:pos + n]
+        return out
+
+    def _update_mix(self, layer: np.ndarray, sign: int) -> None:
+        """Add (+1) or subtract (-1) a layer, a slice per block (see "Storage" above)."""
+        self._mix_jobs.append([layer, sign, None, 0])
+
+    def _run_mix_jobs(self, budget: int | None) -> None:
+        """The next ``budget`` samples (None: all) of pending layer changes, from the playhead on."""
+        length = self.loop_length
+        if budget is None:
+            budget = length * len(self._mix_jobs)
+        mix = self.mix
+        while self._mix_jobs and budget:
+            job = self._mix_jobs[0]
+            layer, sign, start, done = job
+            if start is None:
+                playing = self.state in (State.PLAYING, State.OVERDUBBING)
+                start = job[2] = self.grid % length if playing else 0
+            for _, pos, n in ring_segments((start + done) % length, min(budget, length - done), length):
+                if sign > 0:
+                    mix[pos:pos + n] += layer[pos:pos + n]
+                else:
+                    mix[pos:pos + n] -= layer[pos:pos + n]
+                done += n
+                budget -= n
+            job[3] = done
+            if done >= length:
+                self._mix_jobs.pop(0)
 
     def _reset(self) -> None:
         grid = 0
@@ -837,6 +908,7 @@ class Engine:
         self.current = None
         self.layers = []
         self.redo_layers = []
+        self._mix_jobs = []
         self.input_clipped = False
         self.output_clipped = False
 

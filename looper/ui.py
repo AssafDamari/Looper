@@ -24,11 +24,11 @@ from __future__ import annotations
 import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
     QApplication,
@@ -541,15 +541,46 @@ class LoopRing(QWidget):
         super().__init__()
         self.info = NO_AUDIO_RING
         self._face_key = self._face = None
-        self._marks_key = self._marks = None
+        self._dial_key = self._dial = None
         self.setMinimumSize(220, 220)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAttribute(Qt.WA_OpaquePaintEvent)    # the face layer covers everything: no parent redraw
 
     def set_info(self, info: RingInfo) -> None:
-        if info != self.info:
-            self.info = info
+        if info == self.info:
+            return
+        old, self.info = self.info, info
+        dirty = self._arc_growth(old, info)
+        if dirty is None:
             self.update()
+        elif not dirty.isEmpty():
+            self.update(dirty)          # only the slice the arc grew into
+
+    def _arc_growth(self, old: RingInfo, new: RingInfo) -> QRect | None:
+        """The area to repaint when only the arc grew, or None for a full repaint.
+
+        While playing, only the tip of the arc moves. Repainting just that slice keeps
+        each frame tiny: Qt's drawing holds Python's lock, which the audio thread needs.
+        """
+        a, b = min(1.0, old.fraction), min(1.0, new.fraction)
+        if b < a or b >= 1.0 or replace(old, fraction=new.fraction) != new:   # not just the arc grew
+            return None
+        side, rect, thick, arc = self._geometry()
+        radius = arc.width() / 2
+        if side < 60 or radius <= 0:
+            return None
+        width = thick * 1.8                                  # the glow is the widest stroke
+        pad = math.degrees(width / radius) + 1.0             # round cap, either end
+        lo, hi = a * 360 - pad, b * 360 + pad
+        angles = [lo, hi] + [q for q in range(-90, 451, 90) if lo < q < hi]
+        center = rect.center()
+        xs, ys = [], []
+        for deg in angles:
+            t = math.radians(deg)                            # clockwise from 12 o'clock
+            for r in (radius - width / 2, radius + width / 2):
+                xs.append(center.x() + r * math.sin(t))
+                ys.append(center.y() - r * math.cos(t))
+        return QRectF(QPointF(min(xs), min(ys)), QPointF(max(xs), max(ys))).adjusted(-2, -2, 2, 2).toAlignedRect()
 
     def _geometry(self) -> tuple[float, QRectF, float, QRectF]:
         side = min(self.width(), self.height()) - 8
@@ -587,11 +618,13 @@ class LoopRing(QWidget):
         p.end()
         return pixmap
 
-    def _draw_marks(self, info: RingInfo) -> QPixmap:
-        """Beat dots and the text: these change once a beat at most."""
+    def _draw_dial(self, info: RingInfo) -> QPixmap:
+        """The face with the beat dots and text on it: these change once a beat at most."""
         side, rect, thick, arc = self._geometry()
         center = rect.center()
-        pixmap, p = self._layer(rect.toAlignedRect().toRectF(), Qt.transparent)
+        pixmap = QPixmap(self._face)          # a copy: the face only changes with the size
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.Antialiasing)
         if info.ticks:
             r = side / 2 - thick * 2.6
             dot = max(1.6, side * 0.009 * min(1.0, 24 / info.ticks) ** 0.5)
@@ -636,16 +669,23 @@ class LoopRing(QWidget):
         if side < 60:
             return
         info = self.info
-        size_key = (self.width(), self.height(), self.devicePixelRatioF())
+        dpr = self.devicePixelRatioF()
+        size_key = (self.width(), self.height(), dpr)
         if self._face_key != size_key:
             self._face_key, self._face = size_key, self._draw_face()
-        marks_key = (size_key, info.ticks, info.accent_every, info.current_tick, info.main, info.sub,
-                     info.color, info.title)
-        if self._marks_key != marks_key:
-            self._marks_key, self._marks = marks_key, self._draw_marks(info)
+            self._dial_key = None
+        dial_key = (size_key, info.ticks, info.accent_every, info.current_tick, info.main, info.sub,
+                    info.color, info.title)
+        if self._dial_key != dial_key:
+            self._dial_key, self._dial = dial_key, self._draw_dial(info)
 
         p = QPainter(self)
-        p.drawPixmap(0, 0, self._face)
+        # Usually just the slice the arc grew into. Copied in whole screen pixels, so it lines
+        # up exactly at fractional scaling (125%, 150%) too.
+        r = event.rect()
+        source = QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr).toAlignedRect()
+        p.drawPixmap(QRectF(source.x() / dpr, source.y() / dpr, source.width() / dpr, source.height() / dpr),
+                     self._dial, QRectF(source))
         fraction = min(1.0, info.fraction)
         if fraction > 0:
             p.setRenderHint(QPainter.Antialiasing)
@@ -660,7 +700,6 @@ class LoopRing(QWidget):
             pen.setCapStyle(Qt.RoundCap if fraction < 1 else Qt.FlatCap)
             p.setPen(pen)
             p.drawArc(arc, 90 * 16, span)
-        p.drawPixmap(rect.toAlignedRect().topLeft(), self._marks)
 
 
 class LevelMeter(QWidget):
@@ -678,6 +717,8 @@ class LevelMeter(QWidget):
         self._shown = None
         self.setMinimumSize(30, 120)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        # Paints its own background, so a level change doesn't also repaint the card behind it.
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setToolTip(tooltip + f" CLIP goes out {CLIP_HOLD_SECONDS:g} s after the last overload "
                         "(or click to reset it now).")
 
@@ -699,6 +740,7 @@ class LevelMeter(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
+        p.fillRect(self.rect(), QColor(SURFACE))        # the card's color (opaque: see __init__)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         lamp = QRectF(1, 0, w - 2, self.LAMP)
@@ -790,6 +832,9 @@ class MeterStrip(MixerStrip):
         self.readout.setObjectName("readout")
         self.readout.setAlignment(Qt.AlignCenter)
         self._assemble(name, self.meter, self.readout)
+        # Changes several times a second. A fixed size (both ways: Qt only skips the
+        # re-layout then) keeps that from re-laying out the Mixer card.
+        self.readout.setFixedSize(56, self.readout.sizeHint().height())
 
     def set_peak(self, peak: float, clipped: bool) -> None:
         self.meter.set_peak(peak, clipped)
@@ -1603,9 +1648,14 @@ class LooperWindow(QMainWindow):
         if not e or not e.loop_length:
             self.note("Nothing to export yet")
             return
-        audio = e.mix.copy()
-        if e.current is not None:
-            audio += e.current
+        # An undo/redo may still be being applied. Wait while the audio thread is working
+        # on it; if audio has stopped (stalled stream), settle it on the copy instead.
+        blocks, progress = e.blocks_processed, time.monotonic()
+        while e.mix_pending and time.monotonic() - progress < 0.25:
+            time.sleep(0.01)
+            if e.blocks_processed != blocks:
+                blocks, progress = e.blocks_processed, time.monotonic()
+        audio = e.settled_mix()           # includes an overdub in progress
         ds = e.drum_set
         drums = ds.track_for(e.loop_length) if ds is not None and e.drums_on else None
         if drums is not None and drums.loop_length == e.loop_length:

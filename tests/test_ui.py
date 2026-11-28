@@ -8,7 +8,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QEvent, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, Qt  # noqa: E402
 from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -519,11 +519,113 @@ def test_ring_redraws_only_what_changed(window):
     run(e, 16000 + BLOCK)
     window.refresh()
     window.ring.grab()
-    face, marks = window.ring._face, window.ring._marks
+    face, dial = window.ring._face, window.ring._dial
     run(e, BLOCK)                                      # the arc moves, the beat doesn't
     window.refresh()
     window.ring.grab()
-    assert window.ring._face is face and window.ring._marks is marks
+    assert window.ring._face is face and window.ring._dial is dial
     info = window.ring.info
     window.refresh()                                   # no audio processed: same info
     assert window.ring.info is info
+
+
+def test_ring_repaints_only_the_slice_the_arc_grew_into(app):
+    """Painting holds Python's lock, which the audio thread needs: while playing, each
+    frame repaints just the arc's new tip, and that looks exactly like a full repaint."""
+    from PySide6.QtCore import QObject
+
+    from looper import ui
+
+    ring = ui.LoopRing()
+    ring.resize(700, 560)
+    ring.show()
+    app.processEvents()
+    painted = []
+
+    class Spy(QObject):
+        def eventFilter(self, obj, event):  # noqa: N802
+            if event.type() == QEvent.Paint:
+                painted.append(event.rect().width() * event.rect().height())
+            return False
+
+    spy = Spy()
+    ring.installEventFilter(spy)
+    color = ui.STATE_COLORS[State.PLAYING]
+    for i in range(95):
+        beat = i * 16 // 100
+        ring.set_info(ui.RingInfo(i / 100, 16, 4, beat, f"{beat // 4 + 1}.{beat % 4 + 1}", "of 4 bars",
+                                  color, "PLAYING"))
+        app.processEvents()
+    full = ring.width() * ring.height()
+    slices = [a for a in painted if a < full]
+    assert len(slices) > 60                         # every frame within a beat
+    assert max(slices) < full * 0.1
+
+    screen = app.primaryScreen()
+    shown = screen.grabWindow(ring.winId()).toImage()
+    ring.update()                                   # repaint everything from scratch
+    app.processEvents()
+    assert screen.grabWindow(ring.winId()).toImage() == shown
+    ring.close()
+
+
+RING_AT_SCALE = """
+import os, sys
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QImage, QRegion
+from PySide6.QtWidgets import QApplication
+from looper import ui
+app = QApplication(["x"])
+ring = ui.LoopRing(); ring.resize(700, 560); ring.show(); app.processEvents()
+dpr = ring.devicePixelRatioF()
+assert dpr == float(os.environ["QT_SCALE_FACTOR"]), dpr
+def image():
+    im = QImage(round(700 * dpr), round(560 * dpr), QImage.Format_ARGB32_Premultiplied)
+    im.setDevicePixelRatio(dpr); im.fill(Qt.magenta); return im
+shown = image()                                   # like the window's backing store
+ring.render(shown, QPoint(), QRegion(ring.rect()))
+color = ui.STATE_COLORS[ui.State.PLAYING]
+for i in range(95):
+    beat = i * 16 // 100
+    new = ui.RingInfo(i / 100, 16, 4, beat, f"{beat // 4 + 1}.{beat % 4 + 1}", "of 4 bars", color, "PLAYING")
+    dirty = ring._arc_growth(ring.info, new)
+    ring.info = new
+    ring.render(shown, QPoint(), QRegion(dirty if dirty is not None else ring.rect()))
+full = image()
+ring.render(full, QPoint(), QRegion(ring.rect()))
+sys.exit(0 if shown == full else 1)
+"""
+
+
+@pytest.mark.parametrize("scale", ["1.25", "1.5"])
+def test_ring_slices_line_up_at_fractional_scaling(scale):
+    """Laptops often scale the screen by 125% or 150%: the slices must still match a full repaint."""
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, QT_SCALE_FACTOR=scale, PYTHONPATH=root)
+    result = subprocess.run([sys.executable, "-c", RING_AT_SCALE], env=env, capture_output=True, text=True,
+                            timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_meter_readout_changes_do_not_re_lay_out_the_mixer(window, app):
+    strip = window.in_strip
+    window.show()                                   # Qt skips layout work for hidden widgets
+    app.processEvents()
+    requests = []
+
+    class Spy(QObject):
+        def eventFilter(self, obj, event):  # noqa: N802
+            if event.type() == QEvent.LayoutRequest:
+                requests.append(obj)
+            return False
+
+    spy = Spy()
+    strip.installEventFilter(spy)
+    for text in ("-9 dB", "-12 dB", "—", "-48 dB"):
+        strip.readout.setText(text)
+        app.processEvents()
+    assert requests == []
