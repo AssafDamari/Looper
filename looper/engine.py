@@ -33,6 +33,21 @@ stay in time. Audio from just past ``L`` is crossfaded into the loop start
 Storage: the first take is recorded into ``buffer``; ``mix`` is the view
 ``buffer[:L]`` holding the base loop plus all active overdub layers. Overdubs
 are summed into ``current`` and added to ``mix`` on commit; undo subtracts.
+
+Drums
+-----
+A separate track, never part of ``mix`` (undo doesn't touch it). The UI
+renders a ``drums.render.DrumSet`` and hands it over with ``set_drums``; this
+thread only copies samples out of it, at ``grid mod track length``, so the
+drums sit on the same timeline as everything else:
+
+* While READY with drums on, ``grid`` runs as a free clock ("jam"). Space then
+  starts recording on the next bar line; the drums are the count-in.
+* The groove restarts from its top on the recording downbeat (grid 0).
+* Once the loop is closed the UI renders a track locked to a whole number of
+  loops, so the drums can't drift from the loop.
+* Groove changes and fills start on bar lines. Short ramps (``DRUM_RAMP_SECONDS``)
+  around every jump keep ringing cymbals from clicking.
 """
 
 from __future__ import annotations
@@ -53,6 +68,9 @@ SNAP_MODES = ("bar", "beat", "off")
 LOOP_VOLUME_RANGE_DB = (-12.0, 12.0)
 LIMITER_ATTACK_SECONDS = 0.001    # how fast the limiter turns down (ramp at the start of a block)
 LIMITER_RELEASE_SECONDS = 0.25    # how fast it recovers once the loud part has passed
+DRUM_VOLUME_RANGE_DB = (-30.0, 6.0)
+DRUM_FADE_OUT_SECONDS = 0.003     # fade before a drum jump (groove change, fill, restart)...
+DRUM_FADE_IN_SECONDS = 0.001      # ...and after it (short, to keep the next hit's attack)
 
 
 def db_to_gain(db: float) -> float:
@@ -75,6 +93,9 @@ class Command(enum.Enum):
     REDO = "redo"
     CLEAR = "clear"
     SET_TEMPO = "set_tempo"  # arg: (bpm, beats_per_bar); only while idle
+    DRUMS = "drums"          # arg: on (bool)
+    SET_DRUMS = "set_drums"  # arg: (DrumSet, "now" | "bar" | "restart")
+    FILL = "fill"
 
 
 def ring_segments(start: int, count: int, length: int):
@@ -108,6 +129,7 @@ class Engine:
         click_while_recording: bool = True,
         click_while_playing: bool = False,
         loop_volume_db: float = 0.0,
+        drum_volume_db: float = -10.0,
     ) -> None:
         if snap not in SNAP_MODES:
             raise ValueError(f"snap must be one of {SNAP_MODES}")
@@ -121,6 +143,7 @@ class Engine:
         self.click_while_recording = click_while_recording
         self.click_while_playing = click_while_playing
         self.loop_volume_db = loop_volume_db     # playback level of the loop (not the click)
+        self.drum_volume_db = drum_volume_db
         self._limiter_gain = 1.0
         self._apply_tempo(bpm, beats_per_bar)
 
@@ -142,6 +165,8 @@ class Engine:
         self.state = State.IDLE
         self.grid = 0               # see "One timeline"
         self.loop_length = 0        # 0 until the first loop's length is chosen
+        self.loop_beats = 0         # the loop's length in whole beats (0: not on the beat grid)
+        self.count_in_length = 0    # samples of the current count-in, for the display
         self.capturing = False      # first take still being written
         self._capture_end = 0       # ...up to this loop index (L + crossfade) once L is known
         self.input_peak = 0.0       # max |input| since the UI last called take_input_peak()
@@ -152,6 +177,20 @@ class Engine:
         # Set (while idle) to a calibrate.Calibrator to run a latency measurement
         # instead of looping. The UI clears it when the Calibrator is done.
         self.calibrator = None
+
+        # Drums (see "Drums" above). drums_on is the user's switch; _drums is what plays.
+        self.drums_on = False
+        self._drums = None               # DrumSet
+        self._drums_next = None          # DrumSet waiting for _swap_at
+        self._swap_at = 0
+        self._drums_stop_at = None       # switched off: fade out, silent from here
+        self._count_in_phase = 0         # groove index at grid 0 - (negative grid only)
+        self._fill_at = None             # grid where the fill starts
+        self._fill = None                # (audio, bar) of the fill playing
+        self._cuts: list[int] = []       # grid times of drum jumps, to ramp around
+        self._drum_fade_out = max(1, int(samplerate * DRUM_FADE_OUT_SECONDS))
+        self._drum_fade_in = max(1, int(samplerate * DRUM_FADE_IN_SECONDS))
+        self._drum_buf = np.zeros(8192, dtype=np.float32)
 
     # ---- tempo -----------------------------------------------------------
 
@@ -164,6 +203,21 @@ class Engine:
         lo, hi = LOOP_VOLUME_RANGE_DB
         self._loop_volume_db = float(min(hi, max(lo, db)))
         self.loop_gain = db_to_gain(self._loop_volume_db)
+
+    @property
+    def drum_volume_db(self) -> float:
+        return self._drum_volume_db
+
+    @drum_volume_db.setter
+    def drum_volume_db(self, db: float) -> None:
+        lo, hi = DRUM_VOLUME_RANGE_DB
+        self._drum_volume_db = float(min(hi, max(lo, db)))
+        self.drum_gain = db_to_gain(self._drum_volume_db)
+
+    @property
+    def effective_snap(self) -> str:
+        """Snap mode used to close the loop. Drums need a loop on the beat grid."""
+        return "bar" if self.snap == "off" and self.drums_on else self.snap
 
     def _apply_tempo(self, bpm: float, beats_per_bar: int) -> None:
         self.bpm = float(bpm)
@@ -194,6 +248,18 @@ class Engine:
     def set_tempo(self, bpm: float, beats_per_bar: int | None = None) -> None:
         """Change tempo. Ignored unless idle (the loop length depends on it)."""
         self.send(Command.SET_TEMPO, (bpm, beats_per_bar or self.beats_per_bar))
+
+    def set_drums_on(self, on: bool) -> None:
+        """Drums on or off. Turned on while READY, they start a jam from the top."""
+        self.send(Command.DRUMS, bool(on))
+
+    def set_drums(self, drums, when: str = "bar") -> None:
+        """Play this DrumSet: "now", at the next "bar" line, or "restart" (from the top; READY only)."""
+        self.send(Command.SET_DRUMS, (drums, when))
+
+    def fill(self) -> None:
+        """Play the groove's fill in the next bar."""
+        self.send(Command.FILL)
 
     def take_clips(self) -> tuple[bool, bool]:
         """(input, output) clipped since the last call. Clears both."""
@@ -245,6 +311,31 @@ class Engine:
         return max(1, math.ceil(-self.grid / self.beat_samples))
 
     @property
+    def drum_set(self):
+        """The DrumSet playing (or ready to play), or None."""
+        return self._drums_next or self._drums
+
+    @property
+    def drums_playing(self) -> bool:
+        return (self.drums_on and self._drums is not None and self.calibrator is None
+                and self.state is not State.STOPPED)
+
+    @property
+    def fill_pending(self) -> bool:
+        return self._fill_at is not None
+
+    @property
+    def jam_position(self) -> tuple[float, int]:
+        """While READY with drums: (fraction of the bar played, beat index in the bar)."""
+        ds = self._drums
+        if ds is None or not self.drums_playing:
+            return 0.0, -1
+        track = ds.groove
+        bar = track.beat_length * track.beats_per_bar
+        in_bar = (self._drum_index(ds, track, self.grid) % bar)
+        return in_bar / bar, int(in_bar // track.beat_length)
+
+    @property
     def closing_in_samples(self) -> int:
         """While recording past the press, samples left until the loop closes."""
         if self.state is State.RECORDING and self.loop_length:
@@ -294,11 +385,16 @@ class Engine:
                 self._play(out, guitar, g0 + skip, skip)
             if self._clicks_on():
                 self._add_clicks(out, g0)
+            if self._drums_audible():
+                self._add_drums(out, g0)
             self.grid = g0 + frames
             if self.state is State.COUNT_IN and self.grid >= 0:
                 self.state = State.RECORDING
             if self.state is State.RECORDING and length and self.grid >= length:
                 self.state = State.PLAYING
+        elif self.state is State.IDLE and self._drums_audible():
+            self._add_drums(out, self.grid)     # jamming before recording: grid is a free clock
+            self.grid += frames
 
         if self.monitor:
             out += guitar
@@ -385,12 +481,14 @@ class Engine:
             out[offset:] *= self.loop_gain
 
     def _clicks_on(self) -> bool:
+        if self.drums_on and self._drums is not None:
+            return False                        # the drums keep time instead
         if self.state is State.COUNT_IN:
             return True
         if self.state is State.RECORDING:
             return self.click_while_recording
         # During playback the click only makes sense if the loop is on the grid.
-        return self.click_while_playing and self.snap != "off"
+        return self.click_while_playing and self.loop_beats > 0
 
     def _add_clicks(self, out: np.ndarray, g0: int) -> None:
         length = self.loop_length
@@ -415,6 +513,153 @@ class Engine:
             click = self._accent if k % self.beats_per_bar == 0 else self._tick
             out[offset + a - start:offset + b - start] += click[a - t:b - t] * self.click_volume
 
+    # ---- drums (audio thread) ---------------------------------------------
+
+    def _drums_audible(self) -> bool:
+        if self._drums is None:
+            return False
+        if self.drums_on:
+            return True
+        return self._drums_stop_at is not None and self.grid < self._drums_stop_at
+
+    def _drum_index(self, ds, track, g: int) -> int:
+        n = len(track.audio)
+        if g < 0 and track is ds.groove:
+            return (g + self._count_in_phase) % n
+        return g % n
+
+    def _next_bar_line(self) -> int:
+        """Grid time of the next bar line of the drums playing (now, if on one)."""
+        ds = self._drums
+        track = ds.track_for(self.loop_length)
+        return self.grid + track.to_next_bar(self._drum_index(ds, track, self.grid))
+
+    def _read_drums(self, ds, dst: np.ndarray, g: int) -> None:
+        n = len(dst)
+        if g < 0 < g + n:                       # the recording downbeat is inside this block
+            self._read_drums(ds, dst[:-g], g)
+            self._read_drums(ds, dst[-g:], 0)
+            return
+        track = ds.track_for(self.loop_length)
+        audio = track.audio
+        start = self._drum_index(ds, track, g)
+        for off, pos, m in ring_segments(start, n, len(audio)):
+            dst[off:off + m] = audio[pos:pos + m]
+
+    def _add_drums(self, out: np.ndarray, g0: int) -> None:
+        n = len(out)
+        if n > len(self._drum_buf):
+            self._drum_buf = np.zeros(n, dtype=np.float32)
+        buf = self._drum_buf[:n]
+
+        if self._drums_next is not None and self._swap_at <= g0:
+            self._drums, self._drums_next = self._drums_next, None
+        split = n
+        if self._drums_next is not None and self._swap_at < g0 + n:
+            split = self._swap_at - g0
+        self._read_drums(self._drums, buf[:split], g0)
+        if split < n:
+            self._drums, self._drums_next = self._drums_next, None
+            self._read_drums(self._drums, buf[split:], g0 + split)
+
+        # Fades around jumps, then the fill replaces the groove for one bar.
+        fade_out, fade_in = self._drum_fade_out, self._drum_fade_in
+        live = []
+        for c in self._cuts:
+            if c + fade_in <= g0:
+                continue
+            live.append(c)
+            a, b = max(g0, c - fade_out), min(g0 + n, c)
+            if b > a:
+                buf[a - g0:b - g0] *= (c - np.arange(a, b)) / fade_out
+            a, b = max(g0, c), min(g0 + n, c + fade_in)
+            if b > a:
+                buf[a - g0:b - g0] *= (np.arange(a, b) - c + 1) / fade_in
+        self._cuts = live
+
+        if self._fill_at is not None:
+            audio, bar = self._fill
+            f0 = self._fill_at
+            a, b = max(g0, f0), min(g0 + n, f0 + bar)
+            if b > a:
+                buf[a - g0:b - g0] = 0.0
+            a, b = max(g0, f0), min(g0 + n, f0 + len(audio))
+            if b > a:
+                buf[a - g0:b - g0] += audio[a - f0:b - f0]
+            if g0 + n >= f0 + len(audio):
+                self._fill_at = self._fill = None
+
+        stop = self._drums_stop_at
+        if stop is not None and not self.drums_on:
+            if stop < g0 + n:
+                buf[max(0, stop - g0):] = 0.0
+                self._drums_stop_at = None
+        out += buf * self.drum_gain
+
+    def _shift_drum_times(self, delta: int) -> None:
+        """The grid is about to move by ``delta``: keep scheduled drum events where they were."""
+        self._swap_at += delta
+        self._cuts = [c + delta for c in self._cuts]
+        if self._fill_at is not None:
+            self._fill_at += delta
+        if self._drums_stop_at is not None:
+            self._drums_stop_at += delta
+
+    def _on_drums(self, on: bool) -> None:
+        if on == self.drums_on:
+            return
+        self.drums_on = on
+        if on:
+            self._drums_stop_at = None
+            if self.state is State.IDLE:        # start a jam from the top
+                self.grid = 0
+                self._count_in_phase = 0
+                self._cuts = []
+                self._fill_at = self._fill = None
+            else:
+                self._cuts.append(self.grid)    # fade in (the buffer may be mid-cymbal)
+        elif self._drums_audible() and self.state is not State.STOPPED:
+            self._drums_stop_at = self.grid + self._drum_fade_out
+            self._cuts.append(self._drums_stop_at)
+            self._fill_at = self._fill = None
+
+    def _on_set_drums(self, ds, when: str) -> None:
+        if self._drums is None or not self._drums_audible():
+            when = "now" if when != "restart" else when
+        if when == "restart" and self.state is State.IDLE:
+            self._drums, self._drums_next = ds, None
+            if self._drums_audible():
+                self.grid = 0
+                self._count_in_phase = 0
+                self._fill_at = self._fill = None
+                self._cuts = [0]
+            return
+        if when == "bar" and self._drums_next is None:
+            self._swap_at = self._next_bar_line()
+            self._drums_next = ds
+            self._cuts.append(self._swap_at)
+        elif self._drums_next is not None:
+            self._drums_next = ds               # replaces the one waiting; same bar line
+        else:
+            self._drums = ds                    # same groove re-rendered (e.g. locked): seamless
+
+    def _on_fill(self) -> None:
+        if not self._drums_audible() or not self.drums_on or self._fill_at is not None:
+            return
+        t = self._next_bar_line()
+        ds = self._drums_next if self._drums_next is not None and self._swap_at <= t else self._drums
+        if ds.fill is None:
+            return
+        self._fill_at, self._fill = t, (ds.fill, ds.fill_bar)
+        self._cuts += [t, t + ds.fill_bar]
+
+    def _jam_grid(self) -> int:
+        """Grid for READY that keeps the drums going without a jump."""
+        ds = self._drums
+        track = ds.track_for(self.loop_length)
+        beat = track.pattern_beat(self._drum_index(ds, track, self.grid))
+        return round(beat * ds.groove.beat_length) % len(ds.groove.audio)
+
     # ---- state changes (audio thread, at block start) ----------------------
 
     def _apply_commands(self) -> None:
@@ -435,14 +680,34 @@ class Engine:
                 self._reset()
             elif command is Command.SET_TEMPO and self.state is State.IDLE:
                 self._apply_tempo(*arg)
+            elif command is Command.DRUMS:
+                self._on_drums(arg)
+            elif command is Command.SET_DRUMS:
+                self._on_set_drums(*arg)
+            elif command is Command.FILL:
+                self._on_fill()
 
     def _on_press(self) -> None:
         state = self.state
         if state is State.IDLE and self.calibrator is not None:
             return                            # busy measuring latency
         if state is State.IDLE:
-            count_in = round(self.count_in_bars * self.bar_samples)
+            if self.drums_on and self._drums is not None:
+                # Jamming: record from the next bar line; the drums are the count-in.
+                if self._drums_next is not None:
+                    self._drums, self._drums_next = self._drums_next, None
+                ds = self._drums
+                t = self._next_bar_line()
+                count_in = t - self.grid
+                self._count_in_phase = self._drum_index(ds, ds.groove, t)
+                self._shift_drum_times(-t)
+                if self._count_in_phase:
+                    self._cuts.append(0)        # the groove restarts from its top on the downbeat
+            else:
+                count_in = round(self.count_in_bars * self.bar_samples)
+                self._count_in_phase = 0
             self.grid = -count_in
+            self.count_in_length = count_in
             self.capturing = True
             self.state = State.COUNT_IN if count_in else State.RECORDING
         elif state is State.COUNT_IN:
@@ -461,9 +726,10 @@ class Engine:
 
     def snapped_length(self, press_grid: int) -> int:
         """Loop length for a second press at ``press_grid`` (samples after the downbeat)."""
-        if self.snap == "off":
+        snap = self.effective_snap
+        if snap == "off":
             return min(press_grid, self.max_loop_samples)
-        unit = self.bar_samples if self.snap == "bar" else self.beat_samples
+        unit = self.bar_samples if snap == "bar" else self.beat_samples
         max_units = max(1, int((self.max_loop_samples - self._xfade) // unit))
         units = min(max_units, max(1, round(press_grid / unit)))
         return round(units * unit)
@@ -483,6 +749,7 @@ class Engine:
             k = min(recorded - length, xf)
             self.buffer[:k] += self.buffer[length:length + k] * self._fade_out[:k]
 
+        self.loop_beats = round(length / self.beat_samples) if self.effective_snap != "off" else 0
         self.loop_length = length
         self.mix = self.buffer[:length]
         self._capture_end = length + xf
@@ -491,6 +758,9 @@ class Engine:
             self.state = State.PLAYING        # pressed late: play on, already in time
 
     def _on_stop_play(self) -> None:
+        if self.state is State.IDLE and self.drums_on:
+            self._on_drums(False)             # Stop while jamming stops the drums
+            return
         if self.state is State.OVERDUBBING:
             self._commit_overdub()
             self.state = State.PLAYING
@@ -501,7 +771,15 @@ class Engine:
             self._resume()
 
     def _resume(self) -> None:
-        self.grid = self.loop_length          # top of the loop
+        top = self.loop_length                # top of the loop...
+        if self._drums is not None:
+            track = self._drums.track_for(self.loop_length)
+            if track.loop_length == self.loop_length:
+                top = len(track.audio)        # ...and of the drum cycle
+            self._cuts = [top]
+            self._fill_at = self._fill = None
+            self._drums_stop_at = None
+        self.grid = top
         self.state = State.PLAYING
 
     def _on_undo(self) -> None:
@@ -529,9 +807,24 @@ class Engine:
         self.redo_layers.clear()
 
     def _reset(self) -> None:
+        grid = 0
+        if self._drums is not None:
+            if self._drums_next is not None:
+                self._drums, self._drums_next = self._drums_next, None
+            if self.state is State.STOPPED:
+                self.drums_on = False         # cleared while silent: stay silent
+            elif self.drums_on and self.state is not State.IDLE:
+                grid = self._jam_grid()       # keep the drums going, without a jump
+            elif self.state is State.IDLE:
+                grid = self.grid
+            self._fill_at = self._fill = None
+            self._cuts = []
+            self._count_in_phase = 0
+            self._drums_stop_at = None
         self.state = State.IDLE
-        self.grid = 0
+        self.grid = grid
         self.loop_length = 0
+        self.loop_beats = 0
         self.capturing = False
         self.mix = self.buffer[:0]
         self.current = None

@@ -317,3 +317,140 @@ def test_loop_volume_slider_and_keys(window, tmp_path):
     window.close()
     saved = (tmp_path / "guitar-looper" / "config.json").read_text()
     assert '"loop_volume_db": -3.0' in saved
+
+
+# ---- drums ---------------------------------------------------------------------
+
+def test_d_key_starts_a_drum_jam_and_space_records_on_the_next_bar(window):
+    e = window.engine
+    window.refresh()                                  # renders the chosen groove...
+    run(e, BLOCK)                                     # ...which the engine picks up
+    assert e.drum_set is not None and e.drum_set.pattern.key == "rock8"
+    key(window, Qt.Key_D, "d")
+    run(e, BLOCK)
+    window.refresh()
+    assert e.drums_playing and e.state is State.IDLE
+    assert "■" in window.drums_button.text() and window.fill_button.isEnabled()
+    assert "next bar" in window.main_button.text()
+    assert ring_info(e).sub.endswith("drums")
+    run(e, 5000)
+    key(window, Qt.Key_Space, " ")
+    run(e, BLOCK)
+    assert e.state is State.COUNT_IN
+    assert e.count_in_length == 16000 - 5376         # to the next bar line, not a whole bar
+    window.refresh()
+    assert ring_info(e).main == str(e.count_in_beats_left)
+    run(e, 16000)
+    assert e.state is State.RECORDING
+
+
+def test_drums_lock_to_the_loop_once_it_closes(window):
+    e = window.engine
+    key(window, Qt.Key_D, "d")
+    run(e, BLOCK)
+    window.refresh()
+    key(window, Qt.Key_Space, " ")
+    run(e, 16000 + 2 * BLOCK)
+    run(e, 3 * 16000 - 2000, 0.1)
+    key(window, Qt.Key_Space, " ")
+    run(e, 4000)
+    assert e.loop_length == 3 * 16000 and e.loop_beats == 12
+    window.refresh()
+    run(e, BLOCK)
+    track = e.drum_set.track_for(e.loop_length)
+    assert track.loop_length == e.loop_length and len(track.audio) == e.loop_length
+
+
+def test_turning_drums_on_switches_off_snapping_to_bar(window):
+    e = window.engine
+    window.snap_box.setCurrentIndex(window.snap_box.findData("off"))
+    assert e.snap == "off"
+    window.refresh()
+    key(window, Qt.Key_D, "d")
+    assert e.snap == "bar" and window.snap_box.currentData() == "bar"
+    assert "snap to the bar" in window._note
+
+
+def test_s_stops_the_drum_jam(window):
+    e = window.engine
+    window.refresh()
+    key(window, Qt.Key_D, "d")
+    run(e, BLOCK)
+    window.refresh()
+    assert window.stop_button.isEnabled()
+    key(window, Qt.Key_S, "s")
+    run(e, BLOCK)
+    assert not e.drums_on and not e.drums_playing
+
+
+def test_picking_a_waltz_switches_to_three_four_while_ready(window):
+    e = window.engine
+    window.style_box.setCurrentIndex(window.style_box.findData("waltz"))
+    for _ in range(2):                                # the meter change lands a frame later
+        run(e, BLOCK)
+        window.refresh()
+    run(e, BLOCK)
+    assert e.beats_per_bar == 3 and window.cfg.drum_style == "waltz"
+    assert e.drum_set.pattern.beats_per_bar == 3
+
+
+def test_groove_change_while_playing_waits_for_the_bar(window):
+    e = window.engine
+    window.refresh()
+    key(window, Qt.Key_D, "d")
+    run(e, 4000)
+    window.style_box.setCurrentIndex(window.style_box.findData("funk"))
+    window.refresh()
+    run(e, BLOCK)
+    assert e._drums_next is not None and e._drums.pattern.key == "rock8"
+    run(e, 16000)
+    assert e._drums_next is None and e._drums.pattern.key == "funk"
+
+
+def test_drum_volume_slider_and_fill(window):
+    e = window.engine
+    window.drum_slider.setValue(-4)
+    assert e.drum_volume_db == -4 and window.drum_label.text() == "-4 dB"
+    window.refresh()
+    key(window, Qt.Key_D, "d")
+    run(e, BLOCK)
+    key(window, Qt.Key_F, "f")
+    run(e, BLOCK)
+    window.refresh()
+    assert e.fill_pending and not window.fill_button.isEnabled()
+
+
+def test_mix_with_drums_repeats_the_loop_and_avoids_clipping():
+    from looper.ui import mix_with_drums
+
+    loop = np.full(4, 0.5, np.float32)
+    drums = np.zeros(8, np.float32)
+    drums[5] = 1.0
+    out = mix_with_drums(loop, 2.0, drums, 1.0)
+    assert len(out) == 8
+    assert np.max(np.abs(out)) == pytest.approx(0.99)
+    assert out[0] == pytest.approx(0.99 / 2.0)
+
+
+def test_export_with_drums(window, tmp_path, monkeypatch):
+    import soundfile
+
+    import looper.ui as ui_mod
+    e = window.engine
+    key(window, Qt.Key_D, "d")
+    run(e, BLOCK)
+    window.refresh()
+    key(window, Qt.Key_Space, " ")
+    run(e, 16000 + 2 * BLOCK)
+    run(e, 3 * 16000 - 2000, 0.1)
+    key(window, Qt.Key_Space, " ")
+    run(e, 4000)
+    window.refresh()
+    run(e, BLOCK)
+    path = tmp_path / "loop.wav"
+    monkeypatch.setattr(ui_mod.QMessageBox, "question", lambda *a, **k: ui_mod.QMessageBox.Yes)
+    monkeypatch.setattr(ui_mod.QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    window.export_wav()
+    audio, sr = soundfile.read(path)
+    assert sr == SR and len(audio) == 3 * 16000      # a 3-bar loop and the 1-bar groove: one pass
+    assert np.max(np.abs(audio[:2000])) > 0.05        # the downbeat kick is in the file

@@ -56,3 +56,20 @@ def test_volume_keys_and_unknown_keys(monkeypatch):
     assert handle_key("DOWN", engine, None, TapTempo(), 0.0) == "loop volume 0 dB"
     assert handle_key("", engine, None, TapTempo(), 0.0) == ""       # unknown escape sequence
     assert engine.bpm == 100.0 and engine.loop_volume_db == 0.0
+
+
+def test_drum_keys():
+    from looper.cli import TapTempo, handle_key
+    from looper.drums.driver import DrumDriver
+
+    engine = Engine(samplerate=8000, snap="off")
+    drums = DrumDriver(engine)
+    assert drums.update() and not drums.update()           # renders once, then only on changes
+    assert handle_key("d", engine, None, TapTempo(), 0.0, drums) == "drums on (snap: bar)"
+    engine.process(np.zeros((64, 1), np.float32), np.zeros((64, 2), np.float32))
+    assert engine.drums_playing
+    assert "drums" in status_line(engine, 0.0, 120)
+    assert handle_key("y", engine, None, TapTempo(), 0.0, drums) == "groove: Rock 16ths"
+    assert drums.update()
+    assert handle_key("f", engine, None, TapTempo(), 0.0, drums) == "fill on the next bar"
+    assert handle_key("d", engine, None, TapTempo(), 0.0, drums) == "drums off"

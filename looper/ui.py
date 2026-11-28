@@ -11,17 +11,19 @@ before buttons can, so Space never "clicks" a focused button):
   + / -            tempo         T   tap tempo
   K                metronome     M   monitor
   [ / ]            overdub timing -/+ 1 ms
+  D                drums on/off  F   drum fill on the next bar
   Ctrl+E           export the loop to WAV
 """
 
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
@@ -53,7 +55,9 @@ from .cliplight import CLIP_HOLD_SECONDS, ClipLight
 from .calibrate import LOOPBACK, PLAY_ALONG, CalibrationResult, Calibrator, offset_for
 from .cli import BEATS_PER_BAR_CHOICES, TapTempo, apply_args, build_parser, clamp_bpm
 from .devices import Device
-from .engine import LOOP_VOLUME_RANGE_DB, Engine, State
+from .drums import presets as drum_presets
+from .drums.driver import DrumDriver
+from .engine import DRUM_VOLUME_RANGE_DB, LOOP_VOLUME_RANGE_DB, Engine, State
 from .session import Session, SessionError, open_session, prepare_audio, remember
 
 FPS = 30
@@ -85,13 +89,16 @@ STATE_HINTS = {
     State.STOPPED: "Space or S: play   ·   hold Esc: clear",
 }
 KEY_HELP = ("Space record / overdub · U undo · R redo · S stop/play · hold Esc clear · "
-            "+/− tempo · T tap · ↑↓ loop volume · K metronome · M monitor · [ ] sync · Ctrl+E export")
+            "D drums · F fill · +/− tempo · T tap · ↑↓ loop volume · K metronome · M monitor · "
+            "[ ] sync · Ctrl+E export")
+DRUMS_HINT = "Drums are playing · Space: record from the next bar   ·   F: fill   ·   S or D: stop drums"
 
 BG = "#16191d"
 PANEL = "#1f2328"
 TRACK = "#2c323a"
 TEXT = "#e6e9ed"
 MUTED = "#8a939e"
+DRUM_COLOR = "#8e5bd6"
 
 
 # ---- what the loop ring shows (pure, testable without a screen) -----------------
@@ -115,12 +122,18 @@ def ring_info(engine: Engine) -> RingInfo:
     sr = engine.samplerate
 
     if state is State.IDLE:
+        if engine.drums_playing:
+            fraction, current = engine.jam_position
+            return RingInfo(fraction, bpb, bpb, current, f"{engine.bpm:g}", f"BPM · {bpb}/4 · drums",
+                            DRUM_COLOR)
         return RingInfo(0.0, bpb, bpb, -1, f"{engine.bpm:g}", f"BPM · {bpb}/4", color)
 
     if state is State.COUNT_IN:
-        total = engine.count_in_bars * engine.bar_samples
+        # Whole bars, ending on the downbeat (a count-in from the drums may be part of a bar).
+        bars = max(1, math.ceil(engine.count_in_length / engine.bar_samples - 1e-9))
+        total = bars * engine.bar_samples
         done = total + engine.grid
-        ticks = bpb * max(1, engine.count_in_bars)
+        ticks = bpb * bars
         current = min(ticks - 1, int(done // beat))
         return RingInfo(done / total, ticks, bpb, current, str(engine.count_in_beats_left), "count-in", color)
 
@@ -129,7 +142,7 @@ def ring_info(engine: Engine) -> RingInfo:
 
     if state is State.RECORDING:
         if length:   # closing: we know how long the loop will be
-            ticks = round(length / beat) if engine.snap != "off" else 0
+            ticks = engine.loop_beats
             current = int(engine.grid // beat) if ticks else -1
             return RingInfo(engine.grid / length, ticks, bpb, current, f"{bar}.{beat_no}",
                             f"closing in {engine.closing_in_samples / sr:.1f}s", color)
@@ -142,7 +155,7 @@ def ring_info(engine: Engine) -> RingInfo:
 
     position = engine.position
     loop_beats = length / beat
-    on_grid = engine.snap != "off" and abs(loop_beats - round(loop_beats)) < 1e-6
+    on_grid = engine.loop_beats > 0
     if state is State.STOPPED:
         sub = f"{length / sr:.1f}s loop" if not on_grid else f"{round(loop_beats / bpb):g} bar loop"
         return RingInfo(0.0, round(loop_beats) if on_grid and loop_beats <= 64 else 0, bpb, -1,
@@ -175,8 +188,9 @@ def transport_info(engine: Engine | None) -> Transport:
         return Transport("●  Record\nSpace", False, MUTED, "■  Stop\nS", False, "↶  Undo\nU", False, False, False)
     state = engine.state
     red, green, orange = STATE_COLORS[State.RECORDING], STATE_COLORS[State.PLAYING], STATE_COLORS[State.OVERDUBBING]
+    jamming = state is State.IDLE and engine.drums_playing
     main = {
-        State.IDLE: ("●  Record\nSpace", True, red),
+        State.IDLE: ("●  Record from next bar\nSpace" if jamming else "●  Record\nSpace", True, red),
         State.COUNT_IN: ("✕  Cancel count-in\nSpace", True, STATE_COLORS[State.IDLE]),
         State.RECORDING: (("Closing on the bar line…", False, red) if engine.loop_length
                           else ("■  Close loop\nSpace", True, green)),
@@ -185,7 +199,7 @@ def transport_info(engine: Engine | None) -> Transport:
         State.STOPPED: ("▶  Play\nSpace", True, green),
     }[state]
     playing = state in (State.PLAYING, State.OVERDUBBING)
-    stop = ("▶  Play\nS", True) if state is State.STOPPED else ("■  Stop\nS", playing)
+    stop = ("▶  Play\nS", True) if state is State.STOPPED else ("■  Stop\nS", playing or jamming)
     if state is State.OVERDUBBING:
         undo = ("✕  Discard overdub\nU", True)
     else:
@@ -574,6 +588,8 @@ class LooperWindow(QMainWindow):
         self._syncing_controls = False
         self.in_clip_light = ClipLight()
         self.out_clip_light = ClipLight()
+        self.drums: DrumDriver | None = DrumDriver(session.engine, cfg.drum_style) if session else None
+        self._drum_row_shown = None
 
         self.setWindowTitle("Guitar Looper")
         self.resize(920, 720)
@@ -629,6 +645,47 @@ class LooperWindow(QMainWindow):
         side.addWidget(self.export_button)
         middle.addLayout(side, 2)
         outer.addLayout(middle, 1)
+
+        # Drums: a separate track next to the loop.
+        drums_row = QHBoxLayout()
+        drums_row.setSpacing(10)
+        self.drums_button = QPushButton()
+        self.drums_button.setToolTip("Drums on/off (D). While READY they play so you can jam; "
+                                     "Space then records from the next bar line.")
+        self.style_box = QComboBox()
+        for pattern in drum_presets.PRESETS:
+            self.style_box.addItem(pattern.name, pattern.key)
+        self.style_box.setToolTip("Groove. Changing it while the drums play switches on the next bar line.")
+        self.fill_button = QPushButton("Fill\nF")
+        self.fill_button.setToolTip("Play a fill in the next bar, then a crash on the downbeat (F)")
+        lo, hi = DRUM_VOLUME_RANGE_DB
+        self.drum_slider = QSlider(Qt.Horizontal)
+        self.drum_slider.setRange(int(lo), int(hi))
+        self.drum_slider.setPageStep(3)
+        self.drum_slider.setToolTip("Drum volume")
+        self.drum_label = QPushButton()
+        self.drum_label.setFlat(True)
+        self.drum_label.setMinimumWidth(70)
+        self.drum_label.setToolTip("Reset to -10 dB")
+        drums_title = QLabel("DRUMS")
+        drums_title.setStyleSheet(f"color:{MUTED}; font-weight:bold; letter-spacing:1px;")
+        drums_row.addWidget(drums_title)
+        drums_row.addWidget(self.drums_button, 2)
+        drums_row.addWidget(self.style_box, 3)
+        drums_row.addWidget(self.fill_button, 1)
+        drums_row.addWidget(QLabel("Volume"))
+        drums_row.addWidget(self.drum_slider, 3)
+        drums_row.addWidget(self.drum_label)
+        for w in (self.drums_button, self.style_box, self.fill_button, self.drum_slider, self.drum_label):
+            w.setFocusPolicy(Qt.NoFocus)
+        for b in (self.drums_button, self.fill_button):
+            b.setMinimumHeight(48)
+        self.drums_button.clicked.connect(self.toggle_drums)
+        self.fill_button.clicked.connect(self.play_fill)
+        self.style_box.currentIndexChanged.connect(self._drum_style_changed)
+        self.drum_slider.valueChanged.connect(self._drum_volume_changed)
+        self.drum_label.clicked.connect(lambda: self.drum_slider.setValue(-10))
+        outer.addLayout(drums_row)
 
         # Transport: everything the keyboard does, for the mouse.
         transport = QHBoxLayout()
@@ -788,6 +845,11 @@ class LooperWindow(QMainWindow):
             volume = e.loop_volume_db if e else self.cfg.loop_volume_db
             self.volume_slider.setValue(round(volume))
             self._show_volume(volume)
+            style = self.drums.style if self.drums else self.cfg.drum_style
+            self.style_box.setCurrentIndex(max(0, self.style_box.findData(style)))
+            drum_db = e.drum_volume_db if e else self.cfg.drum_volume_db
+            self.drum_slider.setValue(round(drum_db))
+            self._show_drum_volume(drum_db)
         finally:
             self._syncing_controls = False
 
@@ -827,6 +889,55 @@ class LooperWindow(QMainWindow):
         if not self._syncing_controls and self.engine:
             self.engine.loop_volume_db = value
 
+    def _show_drum_volume(self, db: float) -> None:
+        self.drum_label.setText(f"{db:+.0f} dB" if db else "0 dB")
+
+    def _drum_volume_changed(self, value: int) -> None:
+        self._show_drum_volume(value)
+        if not self._syncing_controls and self.engine:
+            self.engine.drum_volume_db = value
+
+    def _drum_style_changed(self) -> None:
+        if self._syncing_controls:
+            return
+        key = self.style_box.currentData()
+        self.cfg.drum_style = key
+        e = self.engine
+        if not self.drums or not e:
+            return
+        self.drums.set_style(key)
+        pattern = drum_presets.get(key)
+        if pattern.beats_per_bar != 4 and pattern.beats_per_bar != e.beats_per_bar:
+            if e.state is State.IDLE:     # e.g. a waltz: switch to its meter
+                self.beats_box.setCurrentIndex(max(0, self.beats_box.findData(pattern.beats_per_bar)))
+                self.note(f"{pattern.name}: switched to {pattern.beats_per_bar}/4")
+                return
+        if pattern.beats_per_bar != e.beats_per_bar:
+            self.note(f"{pattern.name}, adapted to {e.beats_per_bar}/4")
+        elif e.drums_playing:
+            self.note(f"{pattern.name} from the next bar")
+
+    def toggle_drums(self) -> None:
+        e = self.engine
+        if not e or not self.drums or e.calibrator is not None:
+            return
+        on = self.drums.toggle()
+        if on and e.snap == "off":
+            self.snap_box.setCurrentIndex(self.snap_box.findData("bar"))
+            self.note("Drums on · loops now snap to the bar so the drums stay in time")
+        elif on and e.loop_length and not e.loop_beats:
+            self.note("Drums on · this loop isn't on the beat, so the drums can't lock to it")
+        elif on and e.state is State.STOPPED:
+            self.note("Drums on · they start when you press Play")
+        else:
+            self.note(f"Drums {'on' if on else 'off'}")
+
+    def play_fill(self) -> None:
+        e = self.engine
+        if e and e.drums_playing:
+            e.fill()
+            self.note("Fill on the next bar")
+
     def _sync_changed(self, value: float) -> None:
         if not self._syncing_controls and self.session:
             self.session.audio.set_latency_offset(value)
@@ -857,6 +968,16 @@ class LooperWindow(QMainWindow):
         audio = e.mix.copy()
         if e.current is not None:
             audio += e.current
+        ds = e.drum_set
+        drums = ds.track_for(e.loop_length) if ds is not None and e.drums_on else None
+        if drums is not None and drums.loop_length == e.loop_length:
+            answer = QMessageBox.question(
+                self, "Export loop", "Include the drums in the file?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+            if answer == QMessageBox.Cancel:
+                return
+            if answer == QMessageBox.Yes:
+                audio = mix_with_drums(audio, e.loop_gain, drums.audio, e.drum_gain)
         path, _ = QFileDialog.getSaveFileName(self, "Export loop", "loop.wav", "WAV audio (*.wav)")
         if not path:
             return
@@ -918,17 +1039,19 @@ class LooperWindow(QMainWindow):
             except Exception:
                 pass
             self.session = None
+            self.drums = None
 
     def _open_session(self) -> None:
         try:
             self.session = open_session(self.cfg, self.server, self.devices)
+            self.drums = DrumDriver(self.session.engine, self.cfg.drum_style)
             self.session.audio.start()
         except SessionError as err:
-            self.session = None
+            self.session = self.drums = None
             self._show_error(err)
             return
         except Exception as err:  # PortAudio errors on start
-            self.session = None
+            self.session = self.drums = None
             self._show_error(SessionError(str(err)))
             return
         remember(self.cfg, self.session)
@@ -991,6 +1114,10 @@ class LooperWindow(QMainWindow):
             self.note(f"Monitor {'on' if self.monitor_box.isChecked() else 'off'}")
         elif key == Qt.Key_T:
             self.tap_tempo()
+        elif key == Qt.Key_D:
+            self.toggle_drums()
+        elif key == Qt.Key_F:
+            self.play_fill()
         elif key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_Underscore):
             if e.state is not State.IDLE:
                 self.note("Clear the loop first to change tempo")
@@ -1020,6 +1147,8 @@ class LooperWindow(QMainWindow):
 
     def refresh(self) -> None:
         e = self.engine
+        if self.drums:
+            self.drums.update()
         state = e.state if e else State.IDLE
         color = STATE_COLORS[state] if e else MUTED
         title = STATE_TITLES[state] if e else "NO AUDIO"
@@ -1032,7 +1161,10 @@ class LooperWindow(QMainWindow):
             self.hint.setText(self._note)
         else:
             self._note = ""
-            self.hint.setText(STATE_HINTS[state] if e else "Open Audio settings to choose your interface")
+            hint = STATE_HINTS[state] if e else "Open Audio settings to choose your interface"
+            if e and state is State.IDLE and e.drums_playing:
+                hint = DRUMS_HINT
+            self.hint.setText(hint)
 
         self.ring.engine = e
         self.ring.update()
@@ -1054,6 +1186,7 @@ class LooperWindow(QMainWindow):
         has_loop = bool(e and e.loop_length)
         self.export_button.setEnabled(has_loop)
         self._refresh_transport(transport_info(e))
+        self._refresh_drum_row(e)
         if e and idle and abs(self.bpm_box.value() - e.bpm) > 0.05 and not self.bpm_box.hasFocus():
             self._syncing_controls = True
             self.bpm_box.setValue(e.bpm)
@@ -1069,6 +1202,22 @@ class LooperWindow(QMainWindow):
             self.device_label.setText(text)
         else:
             self.device_label.setText("No audio device")
+
+    def _refresh_drum_row(self, e: Engine | None) -> None:
+        on = bool(e and e.drums_on)
+        has_fill = bool(e and e.drum_set is not None and e.drum_set.fill is not None)
+        shown = (bool(e), on, bool(e and e.drums_playing) and has_fill, bool(e and e.fill_pending))
+        if shown == self._drum_row_shown:
+            return
+        self._drum_row_shown = shown
+        has_engine, on, can_fill, pending = shown
+        self.drums_button.setEnabled(has_engine)
+        self.drums_button.setText("■  Drums\nD" if on else "▶  Drums\nD")
+        self.drums_button.setStyleSheet(
+            f"QPushButton {{ background:{DRUM_COLOR}; color:white; font-weight:bold; border-radius:8px; }}"
+            if on else "")
+        self.fill_button.setEnabled(can_fill and not pending)
+        self.fill_button.setText("Fill on next bar…" if pending else "Fill\nF")
 
     def reset_clip_lights(self) -> None:
         if self.engine:
@@ -1097,6 +1246,19 @@ class LooperWindow(QMainWindow):
         self._close_session()
         config_mod.save(self.cfg)
         super().closeEvent(event)
+
+
+def mix_with_drums(loop: np.ndarray, loop_gain: float, drums: np.ndarray, drum_gain: float) -> np.ndarray:
+    """The loop (repeated to cover the whole drum cycle) plus the drums, at their volumes.
+
+    Scaled down if the sum would clip, so the file sounds like what you heard.
+    """
+    repeats = len(drums) // len(loop)
+    out = np.tile(loop * loop_gain, repeats) + drums * drum_gain
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
+    if peak > 1.0:
+        out *= 0.99 / peak
+    return out.astype(np.float32)
 
 
 def qt_problem() -> str | None:

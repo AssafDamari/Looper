@@ -33,6 +33,8 @@ class Config:
     click_while_recording: bool = True # keep the click going during the first take
     click_while_playing: bool = False  # metronome during playback (toggle with k)
     loop_volume_db: float = 0.0        # loop playback level, -12..+12 dB
+    drum_style: str = "rock8"          # groove key from looper/drums/presets.py
+    drum_volume_db: float = -10.0      # drum track level, -30..+6 dB
 
 
 def load(path: Path | None = None) -> Config:

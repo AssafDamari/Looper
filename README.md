@@ -41,7 +41,9 @@ safe.
 | **K** | Metronome while playing | Click on/off during playback |
 | **M** | Monitor through app | Hear the guitar through the computer (see below) |
 | **[ / ]** | Overdub sync | Nudge overdub timing 1 ms earlier or later |
-| **Ctrl+E** | Export WAV… | Save the loop with all its layers |
+| **D** | ▶ Drums | Drums on/off (see [Drums](#drums)) |
+| **F** | Fill | A drum fill in the next bar, then a crash |
+| **Ctrl+E** | Export WAV… | Save the loop with all its layers (and the drums, if you like) |
 
 **The first loop snaps to the beat.** The count-in sets the tempo, so when you press
 Space to close the first loop, its length is rounded to the nearest whole bar:
@@ -72,6 +74,40 @@ after the last overload. Click the meter to turn them off sooner.
   interface.
 - **OUT CLIP:** the stacked layers are too loud coming out. Play overdubs softer, or undo
   the one that pushed it over.
+
+## Drums
+
+A drum track plays along with your loops. It's a separate track: it has its own
+volume, and Undo never removes it.
+
+1. Pick a groove (Rock 8ths, Funk, Blues shuffle, Bossa nova, Waltz… 13 in all)
+   and set the tempo.
+2. Press **D** (or **▶ Drums**). The drums start while READY, so you can jam and
+   find the feel. Nothing is recorded yet.
+3. Press **Space**. Recording starts on the **next bar line**; the drums are the
+   count-in (the click stays quiet while drums play).
+4. Press **Space** near the end of a bar to close the loop. The drums lock to the
+   loop and stay locked for as long as it plays.
+
+While playing:
+
+- **Change the groove** in the list. It switches on the next bar line.
+- **F** plays a fill in the next bar, with a crash on the following downbeat.
+- **D** switches the drums off and on. They come back in time.
+- **S** stops loop and drums together; Play starts both from the top.
+  While READY, **S** stops the drum jam.
+- **Clear** keeps the drums going, so you can record a new loop straight away.
+
+Notes:
+
+- With drums on, loops always snap to the bar (or beat): a free-length loop can't
+  stay in time with a beat.
+- The Waltz is in 3/4: picking it while READY switches to 3/4. Other grooves adapt
+  to whatever beats per bar you choose.
+- **Export** asks whether to include the drums. With drums, the file covers a whole
+  number of loops *and* grooves (a 3-bar loop with a 2-bar groove gives 6 bars), so
+  it loops cleanly.
+- The kit is synthesized (a drum-machine sound): no sample files to install.
 
 ## Calibrating overdub timing
 
@@ -159,6 +195,10 @@ Then delete the `Looper` folder.
 - `looper/ui.py`: the window (PySide6). `looper/cli.py`: the terminal version.
 - `looper/session.py`: device and sample-rate selection, shared by both front ends.
 - `looper/calibrate.py`: latency measurement.
+- `looper/drums/`: the drum kit (`kit.py`), pattern format (`pattern.py`), grooves
+  (`presets.py`), rendering locked to the loop (`render.py`), and `driver.py`, which
+  re-renders when the groove, tempo or loop changes.
+- `DRUMS_PLAN.md`: the drum design and what comes next.
 - `PLAN.md`: design notes and history.
 
 Run the tests with `.venv/bin/python -m pytest -q`. The window tests run offscreen.

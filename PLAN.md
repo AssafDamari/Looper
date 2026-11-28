@@ -258,3 +258,9 @@ Installing from source on the laptop is more reliable.
   `sounddevice` is not installed yet; it goes into the project venv.
 - **Target laptop:** Ubuntu 26.04.1 LTS, PipeWire, Wayland. No Claude Code.
   Installed with `install.sh`.
+
+## Drums (after milestone 6)
+
+Phase 1 of `DRUMS_PLAN.md` is done ✅: a synthesized kit, 13 grooves with fills, a drum jam
+while READY (Space records from the next bar), and a drum track locked to the loop.
+Phases 2 (step sequencer / drum pad) and 3 (MIDI / WAV import) are next.
