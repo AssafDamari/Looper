@@ -234,12 +234,15 @@ Installing from source on the laptop is more reliable.
    Results are rejected when too few clicks are answered or the timing is too
    uneven. They're saved per interface (ignoring the ALSA slot). Window: "Calibrate…"
    button. Terminal: `--calibrate play|cable`.
-6. **Packaging**: `install.sh`, desktop entry, README; test a fresh install on the
-   second laptop.
-   Done so far: `looper.sh` (the launcher, logs to
-   `~/.cache/guitar-looper/last-run.log`), `assets/guitar-looper.svg` (icon), and
-   `install-shortcut.sh` (adds the shortcut to the app menu and the Desktop, marked
-   trusted for GNOME). The window class is `guitar-looper`, matching StartupWMClass.
+6. ✅ **Packaging**: `install.sh` installs missing system libraries (it checks for the
+   library files and tries the old and new `t64` package names), creates `.venv`,
+   checks that everything loads, adds the shortcut, and lists audio devices. It's
+   safe to re-run. Tested on a fresh copy here: about 30 s the first time, 4.5 s on a
+   re-run, and all tests pass in the copy. `README.md` covers install, keys,
+   calibration, troubleshooting, moving to another computer (`git archive`), and a
+   first-run checklist for the 26.04 laptop.
+   **Still to do on the laptop:** run the checklist. The PipeWire path, Wayland, and
+   Python 3.13/3.14 have only been tested in theory.
 7. Nice-to-haves (later): WAV export, per-layer volume/mute, multiply loop length
    (×2), MIDI footswitch support, save/load sessions.
 
